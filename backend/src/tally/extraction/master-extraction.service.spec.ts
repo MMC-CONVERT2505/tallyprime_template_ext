@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { EnvelopeBuilder } from '../xml/envelope.builder';
 import { TallyResponseParser } from '../xml/response.parser';
+import { XmlParseWorkerService } from '../xml/xml-parse-worker.service';
 import { MasterExtractionService } from './master-extraction.service';
 
 describe('MasterExtractionService', () => {
@@ -31,6 +32,11 @@ describe('MasterExtractionService', () => {
       post: overrides.connectorPost ?? jest.fn().mockResolvedValue('<ENVELOPE></ENVELOPE>'),
     };
     const parser = new TallyResponseParser();
+    // Real instance wrapping the same parser — every test payload here is
+    // tiny (well under the worker-dispatch threshold), so this always takes
+    // the synchronous in-process path and behaves identically to calling
+    // parser.mapLedgers/mapStockItems directly, with no mocking needed.
+    const parserWorker = new XmlParseWorkerService(parser);
     const config = {
       getOrThrow: () => ({
         defaultCompany: overrides.defaultCompany ?? '',
@@ -48,6 +54,7 @@ describe('MasterExtractionService', () => {
     };
 
     const service = new MasterExtractionService(
+      parserWorker,
       builder,
       connector as any,
       parser,
@@ -306,10 +313,12 @@ describe('MasterExtractionService', () => {
       const connector = { post: jest.fn() };
       const builder = new EnvelopeBuilder();
       const parser = new TallyResponseParser();
+      const parserWorker = new XmlParseWorkerService(parser);
       const config = { getOrThrow: () => ({ defaultCompany: '' }) };
       const redis = { get: jest.fn().mockResolvedValue(JSON.stringify(cached)), set: jest.fn() };
 
       const service = new MasterExtractionService(
+        parserWorker,
         builder,
         connector as any,
         parser,
@@ -328,6 +337,7 @@ describe('MasterExtractionService', () => {
       const connector = { post: jest.fn().mockResolvedValue('<ENVELOPE></ENVELOPE>') };
       const builder = new EnvelopeBuilder();
       const parser = new TallyResponseParser();
+      const parserWorker = new XmlParseWorkerService(parser);
       const config = { getOrThrow: () => ({ defaultCompany: '' }) };
       const redis = {
         get: jest.fn().mockResolvedValue(JSON.stringify([{ name: 'Stale Co' }])),
@@ -335,6 +345,7 @@ describe('MasterExtractionService', () => {
       };
 
       const service = new MasterExtractionService(
+        parserWorker,
         builder,
         connector as any,
         parser,
@@ -352,14 +363,16 @@ describe('MasterExtractionService', () => {
 
   describe('resolveDateRange', () => {
     function makeServiceWithCachedCompanies(
-      cached: Array<{ name: string; startingFrom?: string | null }>,
+      cached: Array<{ name: string; startingFrom?: string | null; booksFrom?: string | null }>,
     ) {
       const connector = { post: jest.fn() };
       const builder = new EnvelopeBuilder();
       const parser = new TallyResponseParser();
+      const parserWorker = new XmlParseWorkerService(parser);
       const config = { getOrThrow: () => ({ defaultCompany: '' }) };
       const redis = { get: jest.fn().mockResolvedValue(JSON.stringify(cached)), set: jest.fn() };
       return new MasterExtractionService(
+        parserWorker,
         builder,
         connector as any,
         parser,
@@ -373,8 +386,10 @@ describe('MasterExtractionService', () => {
       const connector = { post: jest.fn() };
       const builder = new EnvelopeBuilder();
       const parser = new TallyResponseParser();
+      const parserWorker = new XmlParseWorkerService(parser);
       const config = { getOrThrow: () => ({ defaultCompany: '' }) };
       const service = new MasterExtractionService(
+        parserWorker,
         builder,
         connector as any,
         parser,
@@ -389,17 +404,29 @@ describe('MasterExtractionService', () => {
       expect(connector.post).not.toHaveBeenCalled();
     });
 
-    it("falls back to the company's own StartingFrom through today when both dates are omitted", async () => {
-      const service = makeServiceWithCachedCompanies([{ name: 'ABC Ltd', startingFrom: '20240401' }]);
+    it("prefers the company's BooksFrom over StartingFrom through today when both dates are omitted — confirmed live these can diverge by months for a split company", async () => {
+      const service = makeServiceWithCachedCompanies([
+        { name: 'ABC Ltd', startingFrom: '20240401', booksFrom: '20241201' },
+      ]);
+
+      const result = await service.resolveDateRange('ABC Ltd');
+
+      expect(result.from).toBe('20241201');
+      expect(result.to).toBe(new Date().toISOString().slice(0, 10).replace(/-/g, ''));
+    });
+
+    it("falls back to the company's own StartingFrom when BooksFrom is absent", async () => {
+      const service = makeServiceWithCachedCompanies([
+        { name: 'ABC Ltd', startingFrom: '20240401', booksFrom: null },
+      ]);
 
       const result = await service.resolveDateRange('ABC Ltd');
 
       expect(result.from).toBe('20240401');
-      expect(result.to).toBe(new Date().toISOString().slice(0, 10).replace(/-/g, ''));
     });
 
-    it('falls back to 20000101 when the matched company has no StartingFrom on record', async () => {
-      const service = makeServiceWithCachedCompanies([{ name: 'ABC Ltd', startingFrom: null }]);
+    it('falls back to 20000101 when the matched company has neither BooksFrom nor StartingFrom on record', async () => {
+      const service = makeServiceWithCachedCompanies([{ name: 'ABC Ltd', startingFrom: null, booksFrom: null }]);
 
       const result = await service.resolveDateRange('ABC Ltd');
 

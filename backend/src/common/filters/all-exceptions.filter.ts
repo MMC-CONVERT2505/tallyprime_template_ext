@@ -78,6 +78,14 @@ export class AllExceptionsFilter implements ExceptionFilter {
       );
     }
 
+    // A long-running request (e.g. an unchunked VOUCHERS fetch) whose client
+    // already gave up and disconnected still runs this filter once its
+    // promise finally settles — writing to that already-closed response
+    // would itself throw (Express's "write after end"/"headers already
+    // sent"), turning one ordinary failure into a second, unrelated one.
+    // The error above is already logged either way; there's just no live
+    // connection left to deliver it to.
+    if (response.headersSent || response.writableEnded) return;
     response.status(status).json(body);
   }
 }

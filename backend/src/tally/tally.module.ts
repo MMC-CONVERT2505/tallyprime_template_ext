@@ -18,6 +18,7 @@ import { TallyHttpClient } from './tally-http.client';
 import { TallyJobsService } from './tally-jobs.service';
 import { EnvelopeBuilder } from './xml/envelope.builder';
 import { TallyResponseParser } from './xml/response.parser';
+import { XmlParseWorkerService } from './xml/xml-parse-worker.service';
 
 /**
  * Real Prisma-backed audit trail (previously a no-op stub that persisted
@@ -85,6 +86,7 @@ const tallyConnectorProvider = {
     tallyConnectorProvider,
     EnvelopeBuilder,
     TallyResponseParser,
+    XmlParseWorkerService,
     extractionJobRepositoryProvider,
     TallyJobsService,
   ],
@@ -98,6 +100,7 @@ const tallyConnectorProvider = {
     TallyHttpClient,
     EnvelopeBuilder,
     TallyResponseParser,
+    XmlParseWorkerService,
   ],
 })
 export class TallyModule {}

@@ -10,7 +10,7 @@ import {
 import { useSelectedCompany } from '../SelectedCompanyContext';
 import { ErrorBanner } from './JsonView';
 import { ResultView } from './ResultView';
-import { IconDownload, IconLayers } from './Icons';
+import { IconCheck, IconDownload, IconLayers } from './Icons';
 import { EmptyState, Spinner } from './ui';
 
 const POLL_INTERVAL_MS = 2000;
@@ -18,6 +18,10 @@ const POLL_INTERVAL_MS = 2000;
  *  freeze the tab (confirmed against a real 13k+ voucher "All vouchers"
  *  view) — the table itself still paginates fine at that size. */
 const LARGE_ROW_THRESHOLD = 3000;
+/** Zoho mapping/templating is deprioritized for now (current focus is raw
+ *  Tally extraction only) — section 2 stays in the source, not deleted,
+ *  just hidden; flip this back on when that work resumes. */
+const SHOW_ZOHO_MAPPING_SECTION = false;
 
 const ZOHO_ENTITY_LABELS: Record<ZohoEntityKey, string> = {
   COA: 'Chart of Accounts',
@@ -54,6 +58,14 @@ function rawEntityLabel(entityType: string): string {
 
 function statusPillClass(status: FullSyncRunStatus): string {
   return status === 'SUCCESS' ? 'pill pill-ok' : status === 'FAILED' ? 'pill pill-off' : 'pill';
+}
+
+/** Every function that failed got skipped rather than aborting the whole
+ *  run (see backend TallyFullSyncService.fetchAndStoreOrSkip) — so the ones
+ *  that succeeded are real, usable data, not something to hide just
+ *  because the run as a whole isn't a clean SUCCESS. */
+function hasUsableData(status: FullSyncRunStatus | undefined): boolean {
+  return status === 'SUCCESS' || status === 'PARTIAL';
 }
 
 interface RawFunction {
@@ -99,6 +111,7 @@ export function FullSyncPanel() {
   const [excelBusy, setExcelBusy] = useState(false);
   const [downloadingEntity, setDownloadingEntity] = useState<ZohoEntityKey | null>(null);
   const [downloadingAll, setDownloadingAll] = useState(false);
+  const [downloadingRaw, setDownloadingRaw] = useState(false);
 
   const refreshStatus = async (forCompany: string) => {
     if (!forCompany) return;
@@ -126,17 +139,30 @@ export function FullSyncPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status?.status, company]);
 
-  const startExtraction = async () => {
+  /**
+   * `resume: true` re-attempts only the entities that failed/weren't
+   * reached in the run being resumed (e.g. VOUCHERS timing out on a huge
+   * date range after every master type already succeeded) — reuses
+   * everything else's already-cached data instead of starting over from
+   * scratch. Same busy-state/guard as a fresh extraction: the two can't
+   * usefully run concurrently for one company anyway (the backend lock
+   * would reject the second one), so there's no need for a separate flag.
+   */
+  const startExtraction = async (resume = false) => {
     if (extractInFlight.current || !company) return;
     extractInFlight.current = true;
     setExtractBusy(true);
     setError(null);
-    // A fresh run invalidates whatever was being browsed from a previous one.
-    setSelectedRaw(null);
-    setRawData(null);
-    setMapped(false);
-    setSelectedZoho(null);
-    setZohoData(null);
+    // A fresh run invalidates whatever was being browsed from a previous
+    // one — a resume keeps it, since most of the underlying data (anything
+    // that already succeeded) isn't actually changing.
+    if (!resume) {
+      setSelectedRaw(null);
+      setRawData(null);
+      setMapped(false);
+      setSelectedZoho(null);
+      setZohoData(null);
+    }
     try {
       // Deliberately no fromDate/toDate — Full Sync always pulls the
       // company's COMPLETE history (Tally's own StartingFrom through today;
@@ -146,8 +172,11 @@ export function FullSyncPanel() {
       // returns ZERO vouchers (live-confirmed, 2026-09-24) instead of an
       // error — Tally's Day Book export just comes back empty rather than
       // failing loudly. "Full Sync" means full; a narrower pull belongs to
-      // the Extractions tab's date-scoped fetch instead.
-      await fullSyncApi.start({ company });
+      // the Extractions tab's date-scoped fetch instead. On resume, the
+      // backend reuses the ORIGINAL run's date range on its own (see
+      // TallyFullSyncService.start's doc comment) — omitting dates here
+      // either way is correct for both cases.
+      await fullSyncApi.start({ company, resume });
       await refreshStatus(company);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : String(err));
@@ -169,6 +198,20 @@ export function FullSyncPanel() {
       setError(err instanceof ApiError ? err.message : String(err));
     } finally {
       setRawBusy(false);
+    }
+  };
+
+  const downloadRawZip = async () => {
+    if (!company || downloadingRaw) return;
+    setDownloadingRaw(true);
+    setError(null);
+    try {
+      const blob = await fullSyncApi.rawDataExcelZip(company);
+      saveBlob(blob, `${company}-full-sync-raw.zip`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : String(err));
+    } finally {
+      setDownloadingRaw(false);
     }
   };
 
@@ -269,7 +312,9 @@ export function FullSyncPanel() {
   }, [status]);
 
   const rawIsLarge = Array.isArray(rawData) && rawData.length > LARGE_ROW_THRESHOLD;
-  const succeeded = status?.status === 'SUCCESS';
+  const succeeded = hasUsableData(status?.status);
+  const failedEntities = status?.manifest?.failedEntities ?? {};
+  const failedEntityKeys = Object.keys(failedEntities);
 
   return (
     <div className="panel">
@@ -298,6 +343,18 @@ export function FullSyncPanel() {
             {extractBusy && <Spinner />}
             {extractBusy ? 'Starting…' : 'Extract All Tally Data'}
           </button>
+          {(status?.status === 'PARTIAL' || status?.status === 'FAILED') && (
+            <button
+              onClick={() => void startExtraction(true)}
+              disabled={extractBusy || !company}
+              type="button"
+              className="ghost"
+              title="Re-attempts only the function(s) that failed or didn't finish — everything already extracted is reused, not re-fetched from Tally."
+            >
+              {extractBusy && <Spinner />}
+              {extractBusy ? 'Resuming…' : 'Resume Extraction'}
+            </button>
+          )}
           <button
             onClick={() => void refreshStatus(company)}
             disabled={!company || statusLoading}
@@ -309,23 +366,60 @@ export function FullSyncPanel() {
           </button>
         </div>
         {status && status.status !== 'NOT_STARTED' && (
-          <div className="form-row" style={{ marginTop: 10, alignItems: 'center', gap: 10 }}>
-            <span className={statusPillClass(status.status)}>{status.status}</span>
-            {status.status === 'RUNNING' && (
-              <span className="muted small">
-                Running since {status.startedAt ? new Date(status.startedAt).toLocaleTimeString() : '—'}{' '}
-                — a large company can take several minutes (verified live: ~8 min for 13k+ vouchers).
-              </span>
+          <>
+            <div className="form-row" style={{ marginTop: 10, alignItems: 'center', gap: 10 }}>
+              <span className={statusPillClass(status.status)}>{status.status}</span>
+              {status.status === 'RUNNING' && (
+                <span className="muted small">
+                  Running since {status.startedAt ? new Date(status.startedAt).toLocaleTimeString() : '—'}{' '}
+                  — a large company can take several minutes (verified live: ~8 min for 13k+ vouchers).
+                </span>
+              )}
+              {status.status === 'FAILED' && <span className="muted small">{status.error}</span>}
+              {succeeded && status.manifest && (
+                <span className="muted small">
+                  {Object.values(status.manifest.entityCounts)
+                    .reduce((a, b) => a + b, 0)
+                    .toLocaleString()}{' '}
+                  total record(s) as of {new Date(status.manifest.extractedAt).toLocaleString()}
+                </span>
+              )}
+            </div>
+            {status.status === 'RUNNING' && status.progress && (
+              <div className="step-list">
+                {status.progress.functions.map((fn) => {
+                  const isDone = status.progress!.completed.includes(fn);
+                  const isCurrent = !isDone && status.progress!.current === fn;
+                  const label = rawEntityLabel(fn);
+                  const stepClass = isDone ? 'step-done' : isCurrent ? 'step-current' : 'step-pending';
+                  return (
+                    <span
+                      key={fn}
+                      className={`step ${stepClass}`}
+                      title={
+                        isDone
+                          ? `${label}: extracted`
+                          : isCurrent
+                            ? `${label}: extracting now`
+                            : `${label}: not started yet`
+                      }
+                    >
+                      {isDone && <IconCheck />}
+                      {isCurrent && <Spinner />}
+                      {label}
+                    </span>
+                  );
+                })}
+              </div>
             )}
-            {status.status === 'FAILED' && <span className="muted small">{status.error}</span>}
-            {succeeded && status.manifest && (
-              <span className="muted small">
-                {Object.values(status.manifest.entityCounts)
-                  .reduce((a, b) => a + b, 0)
-                  .toLocaleString()}{' '}
-                total record(s) as of {new Date(status.manifest.extractedAt).toLocaleString()}
-              </span>
-            )}
+          </>
+        )}
+        {status?.status === 'PARTIAL' && failedEntityKeys.length > 0 && (
+          <div className="form-row" style={{ marginTop: 6 }}>
+            <span className="muted small">
+              {failedEntityKeys.length} function(s) did not respond and were skipped (everything
+              else below is real, cached data): {failedEntityKeys.join(', ')}.
+            </span>
           </div>
         )}
       </div>
@@ -337,6 +431,18 @@ export function FullSyncPanel() {
           <div className="card-title">
             <IconLayers />
             <h2>1. Extracted data (raw, as cached from Tally)</h2>
+          </div>
+          <div className="form-row" style={{ marginBottom: 12 }}>
+            <button
+              onClick={() => void downloadRawZip()}
+              disabled={downloadingRaw}
+              type="button"
+              className="ghost"
+              title="Downloads one combined .xlsx (one sheet per function) inside a single .zip"
+            >
+              {downloadingRaw ? <Spinner /> : <IconDownload />}
+              {downloadingRaw ? 'Zipping…' : 'Download Raw Data (.zip)'}
+            </button>
           </div>
           {rawFunctions.length === 0 ? (
             <EmptyState message="No data cached yet." />
@@ -373,7 +479,7 @@ export function FullSyncPanel() {
         </div>
       )}
 
-      {succeeded && (
+      {SHOW_ZOHO_MAPPING_SECTION && succeeded && (
         <div className="card">
           <div className="card-title">
             <IconLayers />

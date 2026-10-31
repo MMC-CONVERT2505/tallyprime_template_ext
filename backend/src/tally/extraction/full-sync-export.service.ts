@@ -54,18 +54,46 @@ export class TallyFullSyncExportService {
   }
 
   private async doBuildWorkbook(company: string): Promise<Buffer> {
-    const knownEntityTypes = await this.fullSync.listKnownEntityTypes(company);
-    if (!knownEntityTypes) {
+    const sheets = await this.buildRawSheets(company);
+    if (sheets === null) {
       throw new BadRequestException(
         `"${company}" needs a completed full sync first — run POST /tally/full-sync and wait for ` +
           'it to succeed.',
       );
     }
 
+    const usedNames = new Set(sheets.map((s) => s.name.toLowerCase()));
+    const mapped = await this.getOrComputeMapped(company);
+    for (const key of Object.keys(ZOHO_ENTITIES) as ZohoEntityKey[]) {
+      const entity = mapped[key];
+      sheets.push({
+        name: this.uniqueSheetName(`ZOHO ${key}`, usedNames),
+        headers: entity.headers,
+        rows: entity.rows,
+      });
+    }
+
+    return this.excel.buildDebugWorkbook(sheets);
+  }
+
+  /**
+   * One sheet per raw cached entity (masters + each real voucher type) —
+   * the raw half of `doBuildWorkbook` above, pulled out so the Zoho-free
+   * `doBuildRawZip` below can reuse it without ever touching
+   * `getOrComputeMapped`/`TallyFullSyncMappingService`. Returns `null`
+   * (never throws directly) when full sync has never completed for
+   * `company`, matching `listKnownEntityTypes`'s own "null means never
+   * ran" contract — callers decide how to surface that.
+   */
+  private async buildRawSheets(
+    company: string,
+  ): Promise<Array<{ name: string; headers: string[]; rows: Array<Record<string, unknown>> }> | null> {
+    const knownEntityTypes = await this.fullSync.listKnownEntityTypes(company);
+    if (!knownEntityTypes) return null;
+
     const usedNames = new Set<string>();
     const sheets: Array<{ name: string; headers: string[]; rows: Array<Record<string, unknown>> }> =
       [];
-
     const rawEntityTypes = knownEntityTypes.filter(
       (type) => type !== 'COMPANY' && type !== 'VOUCHERS:ALL',
     );
@@ -78,18 +106,47 @@ export class TallyFullSyncExportService {
       const headers = rows.length > 0 ? this.deriveDynamicHeaders(rows) : NO_RECORDS_HEADER;
       sheets.push({ name: this.uniqueSheetName(`RAW ${entityType}`, usedNames), headers, rows });
     }
+    return sheets;
+  }
 
-    const mapped = await this.getOrComputeMapped(company);
-    for (const key of Object.keys(ZOHO_ENTITIES) as ZohoEntityKey[]) {
-      const entity = mapped[key];
-      sheets.push({
-        name: this.uniqueSheetName(`ZOHO ${key}`, usedNames),
-        headers: entity.headers,
-        rows: entity.rows,
-      });
+  /**
+   * Zoho-free counterpart to `buildWorkbook` — the simplified
+   * Tally→Redis→Excel→Zip pipeline's export step, one sheet per raw
+   * function, zero Zoho computation ever triggered (unlike
+   * `buildWorkbook`, which always computes/reuses all 9 Zoho entities).
+   * Wraps the single combined `.xlsx` in a one-entry `.zip` via the same
+   * `ZipService` `buildMappedZip` below uses.
+   */
+  async buildRawZip(company: string): Promise<Buffer> {
+    if (!this.redis) {
+      throw new BadRequestException('Redis is not configured — the Excel export requires it.');
     }
 
-    return this.excel.buildDebugWorkbook(sheets);
+    const result = await withLock(
+      this.redis,
+      this.fullSync.getLockKey(company),
+      FULL_SYNC_QUICK_LOCK_TTL_MS,
+      () => this.doBuildRawZip(company),
+    );
+    if (result === null) {
+      throw new BadRequestException(
+        `A full sync for "${company}" is currently running — wait for it to finish (GET ` +
+          '/tally/full-sync/status) before generating the raw data export.',
+      );
+    }
+    return result;
+  }
+
+  private async doBuildRawZip(company: string): Promise<Buffer> {
+    const sheets = await this.buildRawSheets(company);
+    if (sheets === null) {
+      throw new BadRequestException(
+        `"${company}" needs a completed full sync first — run POST /tally/full-sync and wait for ` +
+          'it to succeed.',
+      );
+    }
+    const workbook = await this.excel.buildDebugWorkbook(sheets);
+    return this.zip.buildZip([{ filename: 'raw-data.xlsx', buffer: workbook }]);
   }
 
   /**

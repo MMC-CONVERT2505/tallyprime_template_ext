@@ -81,7 +81,23 @@ export class TallyHttpClient implements TallyConnector {
    * @throws TallyCircuitOpenException | TallyUnreachableException | TallyTimeoutException | TallyHttpException
    */
   post(xml: string, opts?: TallyPostOptions): Promise<string> {
-    const run = this.queue.then(() => this.postWithCircuitBreaker(xml, opts));
+    const enqueuedAt = Date.now();
+    const run = this.queue.then(() => {
+      // Confirmed live 2026-10-30: without this, a slow/abandoned-by-its-
+      // caller request ahead in the queue makes a later, totally unrelated
+      // request look "stuck" in its own logs — e.g. a plain single attempt
+      // (retries: 0, 60s ceiling) showing ~194s "elapsed," which was
+      // entirely queue wait, not that call's own processing time. Logged at
+      // WARN only past 1s — sub-second queueing is normal and not worth a
+      // line per request.
+      const queueWaitMs = Date.now() - enqueuedAt;
+      if (queueWaitMs > 1000) {
+        this.logger.warn(
+          `Tally request waited ${queueWaitMs}ms behind other queued request(s) before starting.`,
+        );
+      }
+      return this.postWithCircuitBreaker(xml, opts);
+    });
     this.queue = run.catch(() => undefined);
     return run;
   }

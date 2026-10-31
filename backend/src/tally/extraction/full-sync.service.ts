@@ -20,20 +20,80 @@ import { TransactionExtractionService } from './transaction-extraction.service';
 
 const REDIS_KEY_PREFIX = 'tally:full';
 
+/**
+ * Every function `doFullSync` attempts, IN EXTRACTION ORDER — the canonical
+ * list `FullSyncProgress.functions` echoes back on every status poll, so a
+ * client (the Full Sync Explorer UI) can render each one as done/in-progress/
+ * remaining without hardcoding this project's own fetch order itself, and
+ * without that order silently drifting out of sync with doFullSync's real
+ * sequence (this constant IS what doFullSync iterates in spirit — kept
+ * explicit here so a reviewer changing one is reminded to check the other).
+ */
+export const FULL_SYNC_FUNCTIONS = [
+  'GROUPS',
+  'LEDGERS',
+  'STOCK_ITEMS',
+  'STOCK_GROUPS',
+  'STOCK_CATEGORIES',
+  'UNITS',
+  'CURRENCIES',
+  'GODOWNS',
+  'COST_CENTRES',
+  'COST_CATEGORIES',
+  'VOUCHER_TYPES',
+  'VOUCHERS',
+] as const;
+
+/**
+ * Live, mid-run progress — written to the same STATUS blob a RUNNING
+ * snapshot carries (see `FullSyncStatusSnapshot`), so a client already
+ * polling GET /tally/full-sync/status for the terminal result sees this for
+ * free while it's still in flight. `current` briefly lags one write behind
+ * `completed` by design (see `fetchAndStore`'s doc comment) — a cheap
+ * tradeoff for halving the number of progress writes, not a bug.
+ */
+export interface FullSyncProgress {
+  /** Mirrors FULL_SYNC_FUNCTIONS — included per-snapshot (not just assumed)
+   *  so an older/newer client always renders against the list this exact
+   *  run is actually using. */
+  functions: string[];
+  /** Function names that have finished — succeeded OR failed-and-skipped
+   *  (see `FullSyncManifest.failedEntities` for which is which; a function
+   *  being "completed" here says nothing about whether it succeeded). */
+  completed: string[];
+  /** The function currently being fetched. */
+  current: string;
+}
+
 export interface FullSyncManifest {
   company: string;
   extractedAt: string;
   dateRange: { from: string; to: string };
-  /** Record count per master type, plus a `VOUCHERS` total. */
+  /** Record count per master type, plus a `VOUCHERS` total. A failed
+   *  entity (see `failedEntities`) is counted as 0 here — check
+   *  `failedEntities` before trusting a 0 as "genuinely empty." */
   entityCounts: Record<string, number>;
   /** How many real vouchers of each Tally voucher type were found — a
    *  company can have up to the 24 standard types configured (see
    *  TallyVoucherType) but typically only uses a handful of them. */
   voucherTypeBreakdown: Record<string, number>;
   ttlSeconds: number;
+  /**
+   * Entity types that failed to extract (even after their own service's
+   * internal retries/chunking give up), keyed by entity type with the error
+   * message as the value — empty object means every function succeeded.
+   * One unresponsive Tally function (e.g. VOUCHERS timing out on a huge
+   * date range) must not also take down the other 12 master types this same
+   * run would otherwise have fetched and cached fine: `doFullSync` catches
+   * each function's failure individually, skips it (no Redis key written
+   * for it — absent, not a misleading empty array), and moves on to the
+   * next one. A non-empty `failedEntities` means the run is genuinely
+   * PARTIAL, not a clean SUCCESS — see `FullSyncRunStatus`.
+   */
+  failedEntities: Record<string, string>;
 }
 
-export type FullSyncRunStatus = 'NOT_STARTED' | 'RUNNING' | 'SUCCESS' | 'FAILED';
+export type FullSyncRunStatus = 'NOT_STARTED' | 'RUNNING' | 'SUCCESS' | 'PARTIAL' | 'FAILED';
 
 export interface FullSyncStatusSnapshot {
   status: FullSyncRunStatus;
@@ -41,6 +101,20 @@ export interface FullSyncStatusSnapshot {
   finishedAt?: string;
   error?: string;
   manifest?: FullSyncManifest;
+  /** Only present while status is RUNNING — a terminal write
+   *  (SUCCESS/PARTIAL/FAILED) always replaces the whole snapshot, so this
+   *  naturally disappears once there's a real manifest to show instead. */
+  progress?: FullSyncProgress;
+}
+
+/** Mutable state `doFullSync` threads through its own fetch helpers
+ *  (fetchAndStore/fetchAndStoreOrSkip/fetchAndStoreOrReuse) so each function
+ *  can mark itself in-progress before fetching and completed after, without
+ *  every one of doFullSync's ~12 call sites needing its own progress-writing
+ *  boilerplate. */
+interface ProgressTracker {
+  startedAt: string;
+  completed: string[];
 }
 
 /**
@@ -143,11 +217,23 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
    * comment for why. Rejects synchronously (before any Tally call) if Redis
    * isn't configured or a sync for this company is already running, the same
    * "fail fast" standard `BulkExportService.start` follows.
+   *
+   * `resume`: when true and a prior manifest exists for this company,
+   * re-attempts ONLY the entities that are in its `failedEntities` (or are
+   * missing from Redis despite not having failed — a TTL expiry edge case)
+   * — every other entity's already-cached data is reused as-is rather than
+   * re-fetched from Tally. The date range is always freshly resolved (same
+   * as a non-resumed run) rather than reused from the prior manifest — see
+   * `doFullSync`'s own doc comment for why an earlier version that reused
+   * the prior range was a real bug, not a feature. A no-op (behaves like a
+   * normal fresh run) when there's no prior manifest to resume from. See
+   * `doFullSync`'s `fetchAndStoreOrReuse` for the reuse mechanism.
    */
   async start(
     company?: string,
     fromDate?: string,
     toDate?: string,
+    resume = false,
   ): Promise<{ status: 'RUNNING' }> {
     const resolvedCompany = this.resolveCompany(company);
     if (!this.redis) {
@@ -171,18 +257,25 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
     const startedAt = new Date().toISOString();
     await this.writeStatus(resolvedCompany, { status: 'RUNNING', startedAt });
 
-    void this.runTracked(resolvedCompany, fromDate, toDate, startedAt, lockToken).catch((err) => {
-      this.logger.error(
-        `FULL_SYNC ${resolvedCompany} crashed outside its own error handling: ${String(err)}`,
-      );
-    });
+    void this.runTracked(resolvedCompany, fromDate, toDate, startedAt, lockToken, resume).catch(
+      (err) => {
+        this.logger.error(
+          `FULL_SYNC ${resolvedCompany} crashed outside its own error handling: ${String(err)}`,
+        );
+      },
+    );
 
     return { status: 'RUNNING' };
   }
 
   /** Direct blocking run — used by scripts/tests that want to await the
    *  whole thing; `start()` above is what the HTTP endpoint uses. */
-  async runFullSync(company?: string, fromDate?: string, toDate?: string): Promise<FullSyncManifest> {
+  async runFullSync(
+    company?: string,
+    fromDate?: string,
+    toDate?: string,
+    resume = false,
+  ): Promise<FullSyncManifest> {
     const resolvedCompany = this.resolveCompany(company);
     const startedAt = Date.now();
     const job = await this.createJob(resolvedCompany, {
@@ -191,16 +284,31 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
     });
 
     try {
-      const manifest = await this.doFullSync(resolvedCompany, fromDate, toDate);
+      const manifest = await this.doFullSync(
+        resolvedCompany,
+        fromDate,
+        toDate,
+        resume,
+        new Date(startedAt).toISOString(),
+      );
       const totalRecords = Object.values(manifest.entityCounts).reduce((a, b) => a + b, 0);
+      const failureSummary = this.describeFailures(manifest);
       await this.finishJob(job, ExtractionStatus.SUCCESS, {
         recordCount: totalRecords,
         durationMs: Date.now() - startedAt,
+        error: failureSummary,
       });
-      this.logger.log(
-        `FULL_SYNC for "${resolvedCompany}" succeeded: ${totalRecords} total record(s) ` +
-          `across ${Object.keys(manifest.entityCounts).length} entit(y/ies) in ${Date.now() - startedAt}ms.`,
-      );
+      if (failureSummary) {
+        this.logger.warn(
+          `FULL_SYNC for "${resolvedCompany}" completed PARTIALLY: ${totalRecords} total ` +
+            `record(s) in ${Date.now() - startedAt}ms — ${failureSummary}`,
+        );
+      } else {
+        this.logger.log(
+          `FULL_SYNC for "${resolvedCompany}" succeeded: ${totalRecords} total record(s) ` +
+            `across ${Object.keys(manifest.entityCounts).length} entit(y/ies) in ${Date.now() - startedAt}ms.`,
+        );
+      }
       return manifest;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -249,11 +357,23 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
   async listKnownEntityTypes(company: string): Promise<string[] | null> {
     const manifest = await this.getManifest(company);
     if (!manifest) return null;
-    const masterKeys = Object.keys(manifest.entityCounts).filter((key) => key !== 'VOUCHERS');
-    const voucherKeys = [
-      'VOUCHERS:ALL',
-      ...Object.keys(manifest.voucherTypeBreakdown).map((type) => `VOUCHERS:${type}`),
-    ];
+    // `failedEntities` is absent on a manifest cached before this field
+    // existed (this key's TTL can be up to fullSyncTtlSeconds, a week by
+    // default) — `?? {}` treats that older shape as "nothing failed" rather
+    // than throwing on the missing field.
+    const failed = manifest.failedEntities ?? {};
+    const masterKeys = Object.keys(manifest.entityCounts).filter(
+      (key) => key !== 'VOUCHERS' && !failed[key],
+    );
+    // A failed VOUCHERS run never wrote VOUCHERS:ALL/VOUCHERS:<type> (see
+    // doFullSync's VOUCHERS try/catch) — listing them here would otherwise
+    // promise a key getEntitySnapshot can only answer with null.
+    const voucherKeys = failed.VOUCHERS
+      ? []
+      : [
+          'VOUCHERS:ALL',
+          ...Object.keys(manifest.voucherTypeBreakdown).map((type) => `VOUCHERS:${type}`),
+        ];
     return [...masterKeys, 'COMPANY', ...voucherKeys];
   }
 
@@ -293,26 +413,37 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
     toDate: string | undefined,
     startedAt: string,
     lockToken: string,
+    resume = false,
   ): Promise<void> {
     const startedAtMs = Date.now();
     const job = await this.createJob(company, { fromDate: fromDate ?? null, toDate: toDate ?? null });
     try {
-      const manifest = await this.doFullSync(company, fromDate, toDate);
+      const manifest = await this.doFullSync(company, fromDate, toDate, resume, startedAt);
       const totalRecords = Object.values(manifest.entityCounts).reduce((a, b) => a + b, 0);
+      const failureSummary = this.describeFailures(manifest);
       await this.finishJob(job, ExtractionStatus.SUCCESS, {
         recordCount: totalRecords,
         durationMs: Date.now() - startedAtMs,
+        error: failureSummary,
       });
       await this.writeStatus(company, {
-        status: 'SUCCESS',
+        status: failureSummary ? 'PARTIAL' : 'SUCCESS',
         startedAt,
         finishedAt: new Date().toISOString(),
         manifest,
+        error: failureSummary,
       });
-      this.logger.log(
-        `FULL_SYNC for "${company}" succeeded: ${totalRecords} total record(s) across ` +
-          `${Object.keys(manifest.entityCounts).length} entit(y/ies) in ${Date.now() - startedAtMs}ms.`,
-      );
+      if (failureSummary) {
+        this.logger.warn(
+          `FULL_SYNC for "${company}" completed PARTIALLY: ${totalRecords} total record(s) ` +
+            `in ${Date.now() - startedAtMs}ms — ${failureSummary}`,
+        );
+      } else {
+        this.logger.log(
+          `FULL_SYNC for "${company}" succeeded: ${totalRecords} total record(s) across ` +
+            `${Object.keys(manifest.entityCounts).length} entit(y/ies) in ${Date.now() - startedAtMs}ms.`,
+        );
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       await this.finishJob(job, ExtractionStatus.FAILED, {
@@ -335,7 +466,28 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
     company: string,
     fromDate: string | undefined,
     toDate: string | undefined,
+    resume = false,
+    startedAt: string = new Date().toISOString(),
   ): Promise<FullSyncManifest> {
+    const tracker: ProgressTracker = { startedAt, completed: [] };
+
+    // A no-op (behaves like a normal fresh run) when there's nothing to
+    // resume from — see `start`'s doc comment.
+    const priorManifest = resume ? await this.getManifest(company) : null;
+
+    // Read BEFORE the cleanup below deletes it — VOUCHERS:ALL is the one
+    // piece of reusable data living under the VOUCHERS:* prefix that gets
+    // wiped next, so capturing it first is the only way "resume reuses a
+    // successful VOUCHERS result" can work at all (confirmed live: reading
+    // this after the delete silently always misses, forcing a needless
+    // re-fetch every time). See the VOUCHERS block further down for where
+    // this actually gets used.
+    const reusableVouchers = priorManifest?.failedEntities?.VOUCHERS
+      ? null
+      : priorManifest
+        ? await this.getEntitySnapshot<TallyVoucher[]>(company, 'VOUCHERS:ALL')
+        : null;
+
     // Clears the previous run's dynamically-named keys BEFORE writing
     // anything new — VOUCHERS:<type> keys only get (re)written for whichever
     // types this run actually finds (see groupAndStoreByVoucherType below),
@@ -343,16 +495,39 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
     // voucher type deleted or renamed in Tally) would otherwise linger under
     // its own still-valid TTL and get served as if current. MAPPED:* is
     // this-run-derived data from a PRIOR mapping pass over the OLD raw
-    // data — just as stale, for the same reason.
+    // data — just as stale, for the same reason. Safe to do even when
+    // reusing VOUCHERS this run: `reusableVouchers` above already captured
+    // what's needed, and every VOUCHERS:* key this run cares about gets
+    // rewritten below regardless of whether its data is that reused value
+    // or a fresh fetch — see the VOUCHERS block.
     await this.deleteKeysByPattern(this.redisKey(company, 'VOUCHERS:*'));
     await this.deleteKeysByPattern(this.redisKey(company, 'MAPPED:*'));
 
     const entityCounts: Record<string, number> = {};
+    const failedEntities: Record<string, string> = {};
 
     // Resolve the real date range from Tally's own company record when not
     // given explicitly — see MasterExtractionService.resolveDateRange's doc
     // comment (shared with TransactionExtractionService/bulk export, not
     // duplicated here anymore).
+    //
+    // Deliberately does NOT fall back to priorManifest.dateRange when
+    // resuming with no explicit dates — an earlier version did, reasoning
+    // "a retry should target the exact window the original attempt was
+    // for." That reasoning doesn't survive contact with reality: confirmed
+    // live 2026-10-31 that it perpetuates a STALE range forever once one
+    // exists — a run started before the booksFrom-over-startingFrom fix
+    // (see this method's own history) kept being resumed with that old,
+    // wider, slower range indefinitely, since every subsequent resume just
+    // carried the previous (already-stale) manifest's range forward again,
+    // with no way to ever pick up the fix. Re-resolving fresh every time
+    // costs nothing extra (resolveDateRange is a cheap, already-cached
+    // getCompanies() lookup, not a new Tally round trip) and self-heals
+    // the moment resolution logic improves — the ONLY case this changes
+    // behavior for is "both runs omitted dates," where "the company's full
+    // history" is the correct meaning either way, resume or not. An
+    // explicit fromDate/toDate (this call or — unaffected either way —  the
+    // original one) is unconditionally honored, exactly as before.
     const companies = await this.masters.getCompanies();
     const companyInfo = companies.find(
       (c) => c.name.trim().toLowerCase() === company.trim().toLowerCase(),
@@ -370,60 +545,119 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
     // fetchLedgersBatched's for the analogous reserved-ledger risk. Every
     // other master type here is a small, non-batched, non-period-scoped
     // lookup (confirmed live: 0-56 records each on this company). ──
-    const groups = await this.fetchAndStore(company, 'GROUPS', () => this.masters.getGroups(company));
+    const groups = await this.fetchAndStoreOrReuse(
+      company,
+      'GROUPS', () => this.masters.getGroups(company),
+      failedEntities,
+      priorManifest,
+      tracker,
+    );
     entityCounts.GROUPS = groups.length;
     await this.pace();
 
-    const ledgers = await this.fetchAndStore(company, 'LEDGERS', () => this.masters.getLedgers(company));
+    const ledgers = await this.fetchAndStoreOrReuse(
+      company,
+      'LEDGERS', () => this.masters.getLedgers(company),
+      failedEntities,
+      priorManifest,
+      tracker,
+    );
     entityCounts.LEDGERS = ledgers.length;
     await this.pace();
 
-    const stockItems = await this.fetchAndStore(company, 'STOCK_ITEMS', () =>
-      this.masters.getStockItems(company),
+    const stockItems = await this.fetchAndStoreOrReuse(
+      company,
+      'STOCK_ITEMS',
+      () => this.masters.getStockItems(company),
+      failedEntities,
+      priorManifest,
+      tracker,
     );
     entityCounts.STOCK_ITEMS = stockItems.length;
     await this.pace();
 
-    const stockGroups = await this.fetchAndStore(company, 'STOCK_GROUPS', () =>
-      this.masters.getStockGroups(company),
+    const stockGroups = await this.fetchAndStoreOrReuse(
+      company,
+      'STOCK_GROUPS',
+      () => this.masters.getStockGroups(company),
+      failedEntities,
+      priorManifest,
+      tracker,
     );
     entityCounts.STOCK_GROUPS = stockGroups.length;
     await this.pace();
 
-    const stockCategories = await this.fetchAndStore(company, 'STOCK_CATEGORIES', () =>
-      this.masters.getStockCategories(company),
+    const stockCategories = await this.fetchAndStoreOrReuse(
+      company,
+      'STOCK_CATEGORIES',
+      () => this.masters.getStockCategories(company),
+      failedEntities,
+      priorManifest,
+      tracker,
     );
     entityCounts.STOCK_CATEGORIES = stockCategories.length;
     await this.pace();
 
-    const units = await this.fetchAndStore(company, 'UNITS', () => this.masters.getUnits(company));
+    const units = await this.fetchAndStoreOrReuse(
+      company,
+      'UNITS', () => this.masters.getUnits(company),
+      failedEntities,
+      priorManifest,
+      tracker,
+    );
     entityCounts.UNITS = units.length;
     await this.pace();
 
-    const currencies = await this.fetchAndStore(company, 'CURRENCIES', () =>
-      this.masters.getCurrencies(company),
+    const currencies = await this.fetchAndStoreOrReuse(
+      company,
+      'CURRENCIES',
+      () => this.masters.getCurrencies(company),
+      failedEntities,
+      priorManifest,
+      tracker,
     );
     entityCounts.CURRENCIES = currencies.length;
     await this.pace();
 
-    const godowns = await this.fetchAndStore(company, 'GODOWNS', () => this.masters.getGodowns(company));
+    const godowns = await this.fetchAndStoreOrReuse(
+      company,
+      'GODOWNS', () => this.masters.getGodowns(company),
+      failedEntities,
+      priorManifest,
+      tracker,
+    );
     entityCounts.GODOWNS = godowns.length;
     await this.pace();
 
-    const costCentres = await this.fetchAndStore(company, 'COST_CENTRES', () =>
-      this.masters.getCostCentres(company),
+    const costCentres = await this.fetchAndStoreOrReuse(
+      company,
+      'COST_CENTRES',
+      () => this.masters.getCostCentres(company),
+      failedEntities,
+      priorManifest,
+      tracker,
     );
     entityCounts.COST_CENTRES = costCentres.length;
     await this.pace();
 
-    const costCategories = await this.fetchAndStore(company, 'COST_CATEGORIES', () =>
-      this.masters.getCostCategories(company),
+    const costCategories = await this.fetchAndStoreOrReuse(
+      company,
+      'COST_CATEGORIES',
+      () => this.masters.getCostCategories(company),
+      failedEntities,
+      priorManifest,
+      tracker,
     );
     entityCounts.COST_CATEGORIES = costCategories.length;
     await this.pace();
 
-    const voucherTypes = await this.fetchAndStore(company, 'VOUCHER_TYPES', () =>
-      this.masters.getVoucherTypes(company),
+    const voucherTypes = await this.fetchAndStoreOrReuse(
+      company,
+      'VOUCHER_TYPES',
+      () => this.masters.getVoucherTypes(company),
+      failedEntities,
+      priorManifest,
+      tracker,
     );
     entityCounts.VOUCHER_TYPES = voucherTypes.length;
     await this.pace();
@@ -432,19 +666,56 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
     // getVouchers with no voucherType filter already returns all of them
     // (see TransactionExtractionService's own doc comment); the chunking/
     // whole-range-first optimization/pacing for a wide range is already
-    // handled inside it. ──
-    const vouchers = await this.transactions.getVouchers({
-      company,
-      from: resolvedFrom,
-      to: resolvedTo,
-    });
-    entityCounts.VOUCHERS = vouchers.length;
-    await this.writeSnapshot(company, 'VOUCHERS:ALL', vouchers);
-
-    const voucherTypeBreakdown = this.groupAndStoreByVoucherType(company, vouchers);
-    await this.pace();
-    for (const [type, list] of Object.entries(voucherTypeBreakdown.lists)) {
-      await this.writeSnapshot(company, `VOUCHERS:${type}`, list);
+    // handled inside it. Guarded the same way as every master fetch above:
+    // a VOUCHERS failure (the function most exposed to a wide-range Tally
+    // hang — see TransactionExtractionService.fetchVouchersChunked) must
+    // not discard the 12 master types already successfully cached above. ──
+    let vouchers: TallyVoucher[] = [];
+    let voucherTypeBreakdown: { counts: Record<string, number>; lists: Record<string, TallyVoucher[]> } = {
+      counts: {},
+      lists: {},
+    };
+    // Resume: VOUCHERS already succeeded last time and its snapshot hasn't
+    // expired — reuse it instead of re-fetching (the one function most
+    // likely to be what a resume is FOR, given it's also the one most
+    // exposed to a wide-range Tally hang). Falls through to a normal fetch
+    // if the cache had already expired despite not having failed (a TTL
+    // edge case) — `reusableVouchers` was captured up front, before the
+    // cleanup above deleted the key it reads.
+    await this.writeProgress(company, tracker, 'VOUCHERS');
+    if (reusableVouchers !== null) {
+      vouchers = reusableVouchers;
+      entityCounts.VOUCHERS = vouchers.length;
+      voucherTypeBreakdown = this.groupAndStoreByVoucherType(company, vouchers);
+      this.logger.log(
+        `FULL_SYNC VOUCHERS for "${company}": reusing ${vouchers.length} record(s) already ` +
+          'extracted in the run being resumed — skipping re-fetch.',
+      );
+    } else {
+      try {
+        vouchers = await this.transactions.getVouchers({ company, from: resolvedFrom, to: resolvedTo });
+        entityCounts.VOUCHERS = vouchers.length;
+        voucherTypeBreakdown = this.groupAndStoreByVoucherType(company, vouchers);
+        await this.pace();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        failedEntities.VOUCHERS = message;
+        entityCounts.VOUCHERS = 0;
+        this.logger.warn(
+          `FULL_SYNC VOUCHERS for "${company}" failed (${message}) — skipping it and keeping ` +
+            `the ${Object.keys(entityCounts).length - 1} other function(s) already extracted this run.`,
+        );
+      }
+    }
+    tracker.completed.push('VOUCHERS');
+    // Written either way (fresh fetch or reused) so VOUCHERS:ALL/VOUCHERS:<type>
+    // survive the upfront delete above with a freshly-renewed TTL — skipped
+    // entirely when VOUCHERS failed (no data to write, same as before).
+    if (!failedEntities.VOUCHERS) {
+      await this.writeSnapshot(company, 'VOUCHERS:ALL', vouchers);
+      for (const [type, list] of Object.entries(voucherTypeBreakdown.lists)) {
+        await this.writeSnapshot(company, `VOUCHERS:${type}`, list);
+      }
     }
 
     const manifest: FullSyncManifest = {
@@ -454,21 +725,117 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
       entityCounts,
       voucherTypeBreakdown: voucherTypeBreakdown.counts,
       ttlSeconds: this.ttlSeconds,
+      failedEntities,
     };
     await this.writeSnapshot(company, 'MANIFEST', manifest);
     return manifest;
   }
 
+  /**
+   * Marks `entityType` as the in-progress function BEFORE fetching it — see
+   * `FullSyncProgress`'s doc comment for why there's no matching "mark
+   * completed" write here too: `tracker.completed` only gets `entityType`
+   * pushed onto it (by this method's two callers, AFTER this returns), so
+   * the NEXT function's own progress write is what actually reflects this
+   * one's completion. Halves the number of Redis writes this run makes for
+   * progress tracking, at the cost of a reader seeing `current` lag
+   * `completed` by one function for the brief window between "this fetch
+   * finished" and "the next one's write lands" — immaterial for a UI poll
+   * cadence measured in seconds, not worth doubling writes to close.
+   */
   private async fetchAndStore<T>(
     company: string,
     entityType: string,
     fetch: () => Promise<T[]>,
+    tracker: ProgressTracker,
   ): Promise<T[]> {
+    await this.writeProgress(company, tracker, entityType);
     const startedAt = Date.now();
     const result = await fetch();
     this.logger.log(`FULL_SYNC ${entityType} for "${company}": ${result.length} record(s) in ${Date.now() - startedAt}ms.`);
     await this.writeSnapshot(company, entityType, result);
     return result;
+  }
+
+  /**
+   * Wraps `fetchAndStore` so one unresponsive Tally function doesn't abort
+   * the rest of the full sync — see `FullSyncManifest.failedEntities`'s doc
+   * comment for why. On failure: no Redis key is written for `entityType`
+   * (the fetch throws before `fetchAndStore` ever reaches its own
+   * `writeSnapshot` call, so this falls out naturally — the key stays
+   * absent rather than being overwritten with a misleading empty array),
+   * the error is recorded into `failedEntities`, and an empty array is
+   * returned so the caller's `entityCounts[type] = result.length` line
+   * doesn't need its own special case. Either way (success or failure),
+   * `entityType` is pushed onto `tracker.completed` here — "completed"
+   * means "doFullSync has moved past it," not "it succeeded."
+   */
+  private async fetchAndStoreOrSkip<T>(
+    company: string,
+    entityType: string,
+    fetch: () => Promise<T[]>,
+    failedEntities: Record<string, string>,
+    tracker: ProgressTracker,
+  ): Promise<T[]> {
+    try {
+      const result = await this.fetchAndStore(company, entityType, fetch, tracker);
+      tracker.completed.push(entityType);
+      return result;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      failedEntities[entityType] = message;
+      this.logger.warn(
+        `FULL_SYNC ${entityType} for "${company}" failed (${message}) — skipping it and ` +
+          `continuing with the rest of the full sync.`,
+      );
+      tracker.completed.push(entityType);
+      return [];
+    }
+  }
+
+  /**
+   * Resume-aware counterpart to `fetchAndStoreOrSkip` — reuses `entityType`'s
+   * already-cached data instead of re-fetching it from Tally when ALL of:
+   * (a) `priorManifest` is given (i.e. this is a resume), (b) `entityType`
+   * wasn't in its `failedEntities` (it genuinely succeeded last time, not
+   * just "wasn't attempted"), and (c) its Redis snapshot hasn't expired out
+   * from under it since. Falls through to a normal `fetchAndStoreOrSkip`
+   * fetch for anything that fails any of those — including the `undefined`/
+   * `null` `priorManifest` case, i.e. an ordinary (non-resume) run behaves
+   * identically to before this existed.
+   */
+  private async fetchAndStoreOrReuse<T>(
+    company: string,
+    entityType: string,
+    fetch: () => Promise<T[]>,
+    failedEntities: Record<string, string>,
+    priorManifest: FullSyncManifest | null,
+    tracker: ProgressTracker,
+  ): Promise<T[]> {
+    if (priorManifest && !priorManifest.failedEntities?.[entityType]) {
+      const cached = await this.getEntitySnapshot<T[]>(company, entityType);
+      if (cached !== null) {
+        await this.writeProgress(company, tracker, entityType);
+        this.logger.log(
+          `FULL_SYNC ${entityType} for "${company}": reusing ${cached.length} record(s) ` +
+            'already extracted in the run being resumed — skipping re-fetch.',
+        );
+        // Re-written (not just left alone) so its TTL doesn't lapse mid-resume.
+        await this.writeSnapshot(company, entityType, cached);
+        tracker.completed.push(entityType);
+        return cached;
+      }
+    }
+    return this.fetchAndStoreOrSkip(company, entityType, fetch, failedEntities, tracker);
+  }
+
+  /** `undefined` when every function succeeded; otherwise a one-line
+   *  summary naming which ones didn't, for logs and the audit-job `error`
+   *  column (which has no separate "partial" state of its own). */
+  private describeFailures(manifest: FullSyncManifest): string | undefined {
+    const failed = Object.keys(manifest.failedEntities);
+    if (failed.length === 0) return undefined;
+    return `${failed.length} of ${Object.keys(manifest.entityCounts).length} function(s) failed and were skipped: ${failed.join(', ')}.`;
   }
 
   /** Groups the already-fetched, unfiltered voucher list by its own
@@ -516,6 +883,29 @@ export class TallyFullSyncService implements OnApplicationBootstrap {
     } catch (err) {
       this.logger.warn(`Could not write FULL_SYNC status for "${company}": ${String(err)}`);
     }
+  }
+
+  /** Best-effort "function N is in progress" write for a still-RUNNING sync
+   *  — see `FullSyncProgress`'s doc comment. Overwrites the whole STATUS
+   *  blob with a fresh RUNNING snapshot carrying the progress, same
+   *  fire-and-forget, log-and-continue style as every other Redis write in
+   *  this class; never the source of truth for anything a terminal
+   *  SUCCESS/PARTIAL/FAILED write (which replaces this entirely) can't
+   *  already answer on its own. */
+  private async writeProgress(
+    company: string,
+    tracker: ProgressTracker,
+    current: string,
+  ): Promise<void> {
+    await this.writeStatus(company, {
+      status: 'RUNNING',
+      startedAt: tracker.startedAt,
+      progress: {
+        functions: [...FULL_SYNC_FUNCTIONS],
+        completed: [...tracker.completed],
+        current,
+      },
+    });
   }
 
   /** Best-effort SCAN+DEL over a glob pattern — used only for this

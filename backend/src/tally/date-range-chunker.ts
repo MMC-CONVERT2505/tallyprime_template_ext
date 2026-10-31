@@ -42,6 +42,13 @@ export function chunkDateRange(fromDate: string, toDate: string, chunkDays: numb
   return chunks;
 }
 
+/** Inclusive day count between two YYYYMMDD dates (same day -> 1). */
+export function daysBetween(fromDate: string, toDate: string): number {
+  const start = parseYyyyMmDd(fromDate);
+  const end = parseYyyyMmDd(toDate);
+  return Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1;
+}
+
 function parseYyyyMmDd(s: string): Date {
   const year = Number(s.slice(0, 4));
   const month = Number(s.slice(4, 6));

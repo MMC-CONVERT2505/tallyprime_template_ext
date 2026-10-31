@@ -18,6 +18,7 @@ import {
   ExtractVouchersDto,
   FullSyncDataQueryDto,
   FullSyncMappedQueryDto,
+  FullSyncStartDto,
   RawReportDto,
 } from './dto/extract.dto';
 import { TallyFullSyncExportService } from './extraction/full-sync-export.service';
@@ -95,10 +96,25 @@ export class TallyController {
     return this.masters.getCostCentres(query.company);
   }
 
-  /** Vouchers for a date range, optionally filtered by voucher type. */
+  /**
+   * Vouchers for a date range, optionally filtered by voucher type.
+   *
+   * Wires the HTTP response's `close` event into an AbortSignal — confirmed
+   * live 2026-10-30 that without this, a caller giving up (browser tab
+   * closed, a client-side timeout, a test script moving on) does NOT stop
+   * the extraction server-side: it keeps running against TallyHttpClient's
+   * single-request-at-a-time queue, silently delaying every OTHER request
+   * queued behind it. `!res.writableEnded` guards against firing on the
+   * ordinary "connection closes after a normal response" case — `close`
+   * fires then too, not just on a genuine client-initiated abort.
+   */
   @Get('vouchers')
-  vouchers(@Query() query: ExtractVouchersDto) {
-    return this.transactions.getVouchers(query);
+  vouchers(@Query() query: ExtractVouchersDto, @Res({ passthrough: true }) res: Response) {
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+    return this.transactions.getVouchers(query, controller.signal);
   }
 
   /**
@@ -153,11 +169,19 @@ export class TallyController {
    * poll GET /tally/full-sync/status?company=... until it reports SUCCESS
    * or FAILED rather than waiting on this call. `fromDate`/`toDate` default
    * to the company's own StartingFrom..today.
+   *
+   * `resume=true` re-attempts only the entities that failed/weren't reached
+   * in the run being resumed, reusing everything else's already-cached data
+   * — see TallyFullSyncService.start's doc comment. Uses `FullSyncStartDto`,
+   * not `ExtractLedgersDto` — see that DTO's own doc comment: the global
+   * ValidationPipe's `forbidNonWhitelisted` rejects `resume` outright
+   * otherwise, even with a separate ad-hoc `@Query('resume')` alongside it
+   * (confirmed live 2026-10-30 — "property resume should not exist").
    */
   @Post('full-sync')
   @HttpCode(HttpStatus.OK)
-  fullSyncRun(@Query() query: ExtractLedgersDto) {
-    return this.fullSync.start(query.company, query.fromDate, query.toDate);
+  fullSyncRun(@Query() query: FullSyncStartDto) {
+    return this.fullSync.start(query.company, query.fromDate, query.toDate, query.resume === 'true');
   }
 
   /** Poll target for the run kicked off above — NOT_STARTED / RUNNING /
@@ -190,6 +214,27 @@ export class TallyController {
       );
     }
     return this.fullSync.getEntitySnapshot(company, query.entityType);
+  }
+
+  /**
+   * All raw cached entities (masters + every real voucher type) as ONE
+   * combined .xlsx — one sheet per function — zipped into a single
+   * downloadable .zip. Zero Zoho involvement, unlike the combined debug
+   * workbook below (see TallyFullSyncExportService.buildRawZip's doc
+   * comment). The "Download Raw Data (.zip)" button's endpoint.
+   */
+  @Get('full-sync/data/excel-zip')
+  async fullSyncDataExcelZip(
+    @Query() query: ExtractLedgersDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const company = this.fullSync.resolveCompany(query.company);
+    const buffer = await this.fullSyncExport.buildRawZip(company);
+    res.set({
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename="${this.sanitizeFilename(company)}-full-sync-raw.zip"`,
+    });
+    return new StreamableFile(buffer);
   }
 
   /**

@@ -182,6 +182,18 @@ export abstract class TallyExtractionServiceBase {
     }
   }
 
+  /** Counterpart to writeCache — used to clear a checkpoint/cache entry once
+   *  it's no longer needed (e.g. a multi-chunk fetch completing
+   *  successfully), so a stale value can never be misread as current. */
+  protected async deleteCache(key: string): Promise<void> {
+    if (!this.redis) return;
+    try {
+      await this.redis.del(key);
+    } catch (err) {
+      this.logger.debug(`Cache delete failure for ${key}: ${String(err)}`);
+    }
+  }
+
   private async createJob(
     type: ExtractionType,
     company: string | null,

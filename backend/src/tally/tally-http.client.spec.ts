@@ -173,6 +173,76 @@ describe('TallyHttpClient — retry with backoff', () => {
       await expect(p1).rejects.toThrow(TallyUnreachableException);
       await expect(p2).resolves.toBe('<ENVELOPE>ok</ENVELOPE>');
     });
+
+    it('warns when a request waits more than 1s behind another queued request', async () => {
+      const { client, httpPost } = makeClient();
+      const logger = (client as unknown as { logger: { warn: jest.Mock } }).logger;
+      const logWarnSpy = jest.spyOn(logger, 'warn');
+      let resolveFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+      });
+
+      httpPost.mockImplementationOnce(() =>
+        from(
+          firstGate.then(() => ({
+            status: 200,
+            headers: {},
+            data: Buffer.from('<ENVELOPE>1</ENVELOPE>'),
+          })),
+        ),
+      );
+      httpPost.mockImplementationOnce(() =>
+        of({ status: 200, headers: {}, data: Buffer.from('<ENVELOPE>2</ENVELOPE>') }),
+      );
+
+      let mockedNow = Date.now();
+      const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => mockedNow);
+
+      const p1 = client.post('<ENVELOPE/>1');
+      // Let p1's own queue-wait check run (and log nothing — it's first in
+      // line, queue was already empty) BEFORE the clock advances or p2 is
+      // even enqueued, so only p2's wait is attributed to the 1.5s delay.
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(logWarnSpy).not.toHaveBeenCalled();
+
+      const p2 = client.post('<ENVELOPE/>2'); // enqueued now — queues behind p1
+      mockedNow += 1500; // simulate 1.5s elapsed while p1 is still pending
+      resolveFirst();
+
+      await expect(p1).resolves.toBe('<ENVELOPE>1</ENVELOPE>');
+      await expect(p2).resolves.toBe('<ENVELOPE>2</ENVELOPE>');
+
+      expect(logWarnSpy).toHaveBeenCalledTimes(1);
+      expect(logWarnSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/waited 1500ms behind other queued request\(s\) before starting/),
+      );
+
+      nowSpy.mockRestore();
+      logWarnSpy.mockRestore();
+    });
+
+    it('does not warn for a request that only waits a negligible amount behind the previous one', async () => {
+      const { client, httpPost } = makeClient();
+      const logger = (client as unknown as { logger: { warn: jest.Mock } }).logger;
+      const logWarnSpy = jest.spyOn(logger, 'warn');
+      httpPost
+        .mockReturnValueOnce(
+          of({ status: 200, headers: {}, data: Buffer.from('<ENVELOPE>1</ENVELOPE>') }),
+        )
+        .mockReturnValueOnce(
+          of({ status: 200, headers: {}, data: Buffer.from('<ENVELOPE>2</ENVELOPE>') }),
+        );
+
+      const p1 = client.post('<ENVELOPE/>1');
+      const p2 = client.post('<ENVELOPE/>2');
+      await Promise.all([p1, p2]);
+
+      expect(logWarnSpy).not.toHaveBeenCalledWith(expect.stringMatching(/waited \d+ms/));
+      logWarnSpy.mockRestore();
+    });
   });
 
   describe('timeout handling', () => {

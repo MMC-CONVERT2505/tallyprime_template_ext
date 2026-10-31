@@ -85,6 +85,8 @@ describe('TallyResponseParser', () => {
         billingPincode: null,
         bankName: null,
         bankAccountNumber: null,
+        ifscCode: null,
+        accountHolderName: null,
         website: null,
         creditLimit: null,
         contactPersonName: null,
@@ -189,6 +191,8 @@ describe('TallyResponseParser', () => {
       const [ledger] = parser.mapLedgers(xml);
       expect(ledger.bankName).toBe('HDFC Bank (India)');
       expect(ledger.bankAccountNumber).toBe('50200048489591');
+      expect(ledger.ifscCode).toBe('HDFC0000968');
+      expect(ledger.accountHolderName).toBe('Accelero Consultants');
     });
 
     it('picks the entry marked Primary when a ledger has multiple PAYMENTDETAILS.LIST entries', () => {
@@ -272,6 +276,8 @@ describe('TallyResponseParser', () => {
       expect(ledger.billingAddress).toBeNull();
       expect(ledger.bankName).toBeNull();
       expect(ledger.bankAccountNumber).toBeNull();
+      expect(ledger.ifscCode).toBeNull();
+      expect(ledger.accountHolderName).toBeNull();
     });
 
     it('captures RESERVEDNAME for Tally system-computed ledgers (e.g. Profit & Loss A/c), null for ordinary ones', () => {
@@ -629,6 +635,30 @@ describe('TallyResponseParser', () => {
       const [voucher] = parser.mapVouchers(xml);
       expect(voucher.ledgerEntries).toHaveLength(1);
       expect(voucher.ledgerEntries[0]).toMatchObject({ ledgerName: 'Only One', amount: 50 });
+    });
+
+    it('reads every BILLALLOCATIONS.LIST entry on a ledger entry into billAllocations, not just the first', () => {
+      const xml =
+        '<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA><TALLYMESSAGE><VOUCHER VCHTYPE="Receipt">' +
+        '<ALLLEDGERENTRIES.LIST><LEDGERNAME>ABC Traders</LEDGERNAME><AMOUNT>-1800.00</AMOUNT>' +
+        '<BILLALLOCATIONS.LIST><NAME>Inv-101</NAME><AMOUNT>-1000.00</AMOUNT></BILLALLOCATIONS.LIST>' +
+        '<BILLALLOCATIONS.LIST><NAME>Inv-102</NAME><AMOUNT>-800.00</AMOUNT></BILLALLOCATIONS.LIST>' +
+        '</ALLLEDGERENTRIES.LIST>' +
+        '</VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.ledgerEntries[0].billAllocations).toEqual([
+        { name: 'Inv-101', amount: -1000 },
+        { name: 'Inv-102', amount: -800 },
+      ]);
+    });
+
+    it('leaves billAllocations an empty array when a ledger entry has no BILLALLOCATIONS.LIST at all', () => {
+      const xml =
+        '<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA><TALLYMESSAGE><VOUCHER VCHTYPE="Journal">' +
+        '<ALLLEDGERENTRIES.LIST><LEDGERNAME>Only One</LEDGERNAME><AMOUNT>50.00</AMOUNT></ALLLEDGERENTRIES.LIST>' +
+        '</VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.ledgerEntries[0].billAllocations).toEqual([]);
     });
 
     it('treats a genuinely empty ALLINVENTORYENTRIES.LIST tag as zero entries, not a phantom one — a real live bug (2026-09-05): a ledger-only Sales voucher with no stock items came back misclassified as item-based because fast-xml-parser turns an empty tag into \'\', and toArray(\'\') wrongly produced a one-element array', () => {

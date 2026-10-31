@@ -3,12 +3,13 @@ import { ConfigService } from '@nestjs/config';
 import { ExtractionJob } from '@prisma/client';
 import Redis from 'ioredis';
 import { REDIS_CLIENT } from '../../redis/redis.module';
-import { chunkDateRange } from '../date-range-chunker';
+import { chunkDateRange, daysBetween, DateChunk } from '../date-range-chunker';
 import { ExtractVouchersDto } from '../dto/extract.dto';
 import { TallyVoucher } from '../interfaces/tally.interfaces';
 import { TALLY_CONNECTOR, TallyConnector } from '../tally-connector.interface';
 import { EnvelopeBuilder } from '../xml/envelope.builder';
 import { TallyResponseParser } from '../xml/response.parser';
+import { XmlParseWorkerService } from '../xml/xml-parse-worker.service';
 import { MasterExtractionService } from './master-extraction.service';
 import { ExtractionJobRepository, ExtractionType, TallyExtractionServiceBase } from './tally-extraction.base';
 
@@ -16,6 +17,23 @@ import { ExtractionJobRepository, ExtractionType, TallyExtractionServiceBase } f
  *  what every private fetch helper below actually works with, so they never
  *  have to re-handle the "maybe still missing" case `getVouchers` already resolved. */
 type ResolvedVouchersDto = Omit<ExtractVouchersDto, 'from' | 'to'> & { from: string; to: string };
+
+/**
+ * Persisted in Redis while a multi-chunk VOUCHERS fetch (runChunkedLoop) is
+ * in flight — see TallyConfig.voucherChunkCheckpointTtlSeconds' doc comment
+ * for why this exists. `chunks` is the EXACT plan this checkpoint was
+ * computed for; a resume only reuses `completedThrough`/`results` when a
+ * freshly-recomputed plan matches it byte-for-byte (see
+ * TransactionExtractionService.runChunkedLoop) — any mismatch (a different
+ * "to" date, a different measured-count-driven chunk size) means the
+ * checkpoint is silently discarded and the fetch starts over, never
+ * misapplied to a plan it wasn't computed for.
+ */
+interface VoucherChunkCheckpoint {
+  chunks: DateChunk[];
+  completedThrough: number;
+  results: TallyVoucher[];
+}
 
 /**
  * Transactional (voucher) extraction, kept separate from
@@ -49,8 +67,31 @@ type ResolvedVouchersDto = Omit<ExtractVouchersDto, 'from' | 'to'> & { from: str
  */
 @Injectable()
 export class TransactionExtractionService extends TallyExtractionServiceBase {
+  /**
+   * Coalesces identical in-flight VOUCHERS requests (same company+range+
+   * type) onto one shared fetch instead of letting each caller independently
+   * queue its own — confirmed live 2026-10-30 that two overlapping requests
+   * for the same window (a retry racing its own original, two tabs, a test
+   * script re-hitting the same range) each pay TallyHttpClient's full queue
+   * wait AND Tally's per-request overhead separately, compounding exactly
+   * the pile-up this project has been chasing. Keyed on the RESOLVED
+   * from/to (not the possibly-omitted dto fields), so two callers who both
+   * omit dates and land on the same effective range still coalesce.
+   *
+   * Known tradeoff, accepted rather than engineered around: the shared
+   * fetch runs under the FIRST caller's AbortSignal — if that caller
+   * disconnects, every coalesced waiter sees the same cancellation, even if
+   * their own connection is still open. Scoped this way deliberately: a
+   * ref-counted "only abort once every waiter has given up" scheme would
+   * add real complexity for a secondary edge case nothing observed live
+   * today actually hit — the pile-up that WAS observed is fully solved by
+   * plain key-based coalescing.
+   */
+  private readonly inFlightVouchers = new Map<string, Promise<TallyVoucher[]>>();
+
   constructor(
     @Inject(MasterExtractionService) private readonly masters: MasterExtractionService,
+    @Inject(XmlParseWorkerService) private readonly parserWorker: XmlParseWorkerService,
     @Inject(EnvelopeBuilder) builder: EnvelopeBuilder,
     @Inject(TALLY_CONNECTOR) connector: TallyConnector,
     @Inject(TallyResponseParser) parser: TallyResponseParser,
@@ -84,33 +125,63 @@ export class TransactionExtractionService extends TallyExtractionServiceBase {
     this.assertDateRange(from, to);
     const resolvedDto: ResolvedVouchersDto = { ...dto, from, to };
 
-    return this.runExtraction(
+    const key = `${resolved}|${from}|${to}|${dto.voucherType ?? ''}`;
+    const existing = this.inFlightVouchers.get(key);
+    if (existing) {
+      this.logger.log(
+        `VOUCHERS ${from}-${to} for "${resolved}": an identical request is already in flight — ` +
+          'reusing it instead of issuing a duplicate.',
+      );
+      return existing;
+    }
+
+    const promise = this.runExtraction(
       ExtractionType.VOUCHERS,
       resolved,
       { company: resolved, from, to, voucherType: dto.voucherType ?? null },
       (job) => this.fetchVouchersChunked(resolved, resolvedDto, signal, job),
       externalJobId,
     );
+    this.inFlightVouchers.set(key, promise);
+    // .catch(() => undefined) here only prevents THIS side-chain's clone of
+    // a rejection from counting as unhandled — the original `promise`
+    // returned below still rejects normally for its real caller(s).
+    promise
+      .finally(() => {
+        if (this.inFlightVouchers.get(key) === promise) this.inFlightVouchers.delete(key);
+      })
+      .catch(() => undefined);
+    return promise;
   }
 
   /**
    * A Day Book export's size scales with the number of days requested (unlike
-   * a ledger balance-as-of-date — see date-range-chunker.ts), so a wide range
-   * is split into several small, reliable requests instead of one large,
-   * timeout-prone one. Below the chunk threshold this is exactly the single
-   * request it always was — no behavior change for the common case.
+   * a ledger balance-as-of-date — see date-range-chunker.ts), but a fixed
+   * day-window says nothing about how much data actually falls inside it —
+   * a "narrow" window over a dense period can hold far more than a "wide"
+   * one over a sparse period. Superseded on 2026-10-31 exactly that
+   * day-window-only design (a blind "try the whole range, catch failure,
+   * fall back to fixed-size chunks" gamble) after it was confirmed live to
+   * have a 100% failure rate against a real 2.7-year, 15,000+-voucher range
+   * (AJP IMPEX) — see TallyConfig.voucherTargetRecordsPerChunk's doc
+   * comment for the full incident.
    *
-   * Above the chunk threshold, one unrestricted whole-range request is tried
-   * FIRST — see tryWholeRangeFetch's doc comment for why this is a pure
-   * optimization, never a correctness risk. Only on its failure/timeout does
-   * this fall through to the proven-safe chunked loop below.
-   *
-   * Each chunk uses `retries: 0`: chunking already trades "one big risky call"
-   * for "several small reliable ones," so a chunk that times out anyway is
-   * more likely a genuinely stuck Tally than a transient blip — nested
-   * per-chunk retries would just multiply the worst-case wait across every
-   * chunk. If a chunk does fail, the whole call throws (no silent partial
-   * data); BullMQ's existing job-level retry covers genuine transient issues.
+   * The strategy now: MEASURE first, decide second.
+   *  1. If the range is already narrow enough that even the old fixed
+   *     window would treat it as one request, skip measuring and just fetch
+   *     it — no point paying for a probe when there's nothing to decide.
+   *  2. Otherwise, probe the ACTUAL record count for the full range (a
+   *     cheap, minimal-field request — EnvelopeBuilder.
+   *     buildVoucherCountProbeRequest). That count, not a day-window guess,
+   *     decides how many chunks are needed (`ceil(count / target)`) and how
+   *     wide each one's date window should be — see
+   *     fetchVouchersByMeasuredCount.
+   *  3. If the probe itself fails (Tally is unreachable/degraded right
+   *     now), fall back to safe, fixed-`voucherChunkDays` chunking rather
+   *     than ever retrying the old whole-range gamble — an unavailable
+   *     measurement must never block extraction, but it also shouldn't be
+   *     "recovered from" by taking the one risky shortcut this redesign
+   *     exists to remove.
    */
   private async fetchVouchersChunked(
     company: string,
@@ -118,28 +189,187 @@ export class TransactionExtractionService extends TallyExtractionServiceBase {
     signal?: AbortSignal,
     job?: ExtractionJob | null,
   ): Promise<TallyVoucher[]> {
-    const chunks = chunkDateRange(dto.from, dto.to, this.tally.voucherChunkDays);
-    if (chunks.length <= 1) {
+    const totalDays = daysBetween(dto.from, dto.to);
+    if (totalDays <= this.tally.voucherChunkDays) {
       const xml = this.builder.buildVouchersRequest(company, dto.from, dto.to, dto.voucherType);
       const raw = await this.connector.post(xml, { signal });
-      return this.filterByVoucherType(this.parser.mapVouchers(raw), dto.voucherType);
+      const parsed = await this.parserWorker.mapVouchers(raw);
+      return this.filterByVoucherType(parsed, dto.voucherType);
     }
 
-    const wholeRangeResult = await this.tryWholeRangeFetch(company, dto, signal, job);
-    if (wholeRangeResult !== null) return wholeRangeResult;
+    const totalCount = await this.probeVoucherCount(company, dto, signal);
+    if (totalCount !== null) {
+      return this.fetchVouchersByMeasuredCount(company, dto, totalDays, totalCount, signal, job);
+    }
 
     this.logger.log(
-      `VOUCHERS ${dto.from}-${dto.to} spans more than ${this.tally.voucherChunkDays} day(s) — ` +
-        `splitting into ${chunks.length} request(s).`,
+      `VOUCHERS ${dto.from}-${dto.to}: count probe unavailable — falling back to fixed ` +
+        `${this.tally.voucherChunkDays}-day chunks.`,
     );
+    const chunks = chunkDateRange(dto.from, dto.to, this.tally.voucherChunkDays);
+    return this.runChunkedLoop(company, dto, chunks, signal, job);
+  }
 
-    const results: TallyVoucher[] = [];
+  /**
+   * Cheap, minimal-field probe for how many Voucher records actually exist
+   * in `dto`'s full date range — see EnvelopeBuilder.
+   * buildVoucherCountProbeRequest's doc comment for the request shape.
+   * Reuses the normal parse pipeline (mapVouchers tolerates the probe's
+   * sparse field set, filling everything but Date/VoucherTypeName with
+   * null/empty defaults — no new parsing code needed) and the same
+   * client-side voucherType filter as every other voucher fetch, so the
+   * COUNT this returns matches exactly what the real fetch would find.
+   *
+   * Returns `null` (never 0) on failure, so a genuinely empty range is
+   * never confused with "couldn't measure it."  No retries (`retries: 0`):
+   * this is a best-effort optimization, not a required step — if it's
+   * slow or unreliable right now, fetchVouchersChunked's caller falls back
+   * to fixed-size chunking immediately rather than spending a retry budget
+   * on a measurement.
+   */
+  private async probeVoucherCount(
+    company: string,
+    dto: ResolvedVouchersDto,
+    signal: AbortSignal | undefined,
+  ): Promise<number | null> {
+    const startedAt = Date.now();
+    try {
+      const xml = this.builder.buildVoucherCountProbeRequest(company, dto.from, dto.to);
+      const raw = await this.connector.post(xml, { retries: 0, signal });
+      const parsed = await this.parserWorker.mapVouchers(raw);
+      const count = this.filterByVoucherType(parsed, dto.voucherType).length;
+      this.logger.log(
+        `VOUCHERS ${dto.from}-${dto.to}: count probe answered in ${Date.now() - startedAt}ms ` +
+          `(${count} record(s) in range).`,
+      );
+      return count;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.log(
+        `VOUCHERS ${dto.from}-${dto.to}: count probe failed after ${Date.now() - startedAt}ms ` +
+          `(${message}).`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Sizes the fetch off a MEASURED record count instead of a day-window
+   * guess — see fetchVouchersChunked's doc comment for the full strategy.
+   * `neededChunks <= 1` (the range holds at most `voucherTargetRecordsPerChunk`
+   * records) fetches it in one request: this is an INFORMED version of the
+   * old whole-range gamble, not a reintroduction of it — we already know
+   * from the probe that there's little to fetch, so there's nothing to
+   * "gamble" on.
+   *
+   * Otherwise, the date window per chunk is `totalDays / neededChunks`,
+   * capped at `voucherChunkDays` (a backstop against uneven distribution —
+   * e.g. all the measured records clustered in one month of a multi-year
+   * range would otherwise compute an oversized window for that dense
+   * slice) and floored at 1 day.
+   */
+  private async fetchVouchersByMeasuredCount(
+    company: string,
+    dto: ResolvedVouchersDto,
+    totalDays: number,
+    totalCount: number,
+    signal: AbortSignal | undefined,
+    job: ExtractionJob | null | undefined,
+  ): Promise<TallyVoucher[]> {
+    const target = this.tally.voucherTargetRecordsPerChunk;
+    const neededChunks = Math.max(1, Math.ceil(totalCount / target));
+
+    if (neededChunks <= 1) {
+      const startedAt = Date.now();
+      const xml = this.builder.buildVouchersRequest(company, dto.from, dto.to, dto.voucherType);
+      const raw = await this.connector.post(xml, { signal });
+      const result = this.filterByVoucherType(
+        this.dedupeVouchers(await this.parserWorker.mapVouchers(raw)),
+        dto.voucherType,
+      );
+      const progressMsg =
+        `VOUCHERS ${dto.from}-${dto.to}: measured ${totalCount} record(s) — fetched in one ` +
+        `request in ${Date.now() - startedAt}ms, chunking skipped entirely.`;
+      this.logger.log(`  ${progressMsg}`);
+      await this.reportProgress(job ?? null, progressMsg, result.length);
+      return result;
+    }
+
+    const chunkDays = Math.max(1, Math.min(this.tally.voucherChunkDays, Math.floor(totalDays / neededChunks)));
+    const chunks = chunkDateRange(dto.from, dto.to, chunkDays);
+    this.logger.log(
+      `VOUCHERS ${dto.from}-${dto.to}: measured ${totalCount} record(s) — splitting into ` +
+        `${chunks.length} request(s) of ~${chunkDays} day(s) each (targeting ~${target} record(s)/chunk).`,
+    );
+    return this.runChunkedLoop(company, dto, chunks, signal, job);
+  }
+
+  /**
+   * Every chunk gets `TallyConfig.voucherChunkRetries` extra attempts
+   * (default 1, so 2 total) — deliberately UNIFORM across every chunk,
+   * including chunk 0. An earlier version singled out chunk 0 for up to 7
+   * extra attempts specifically to recover from a whole-range request it
+   * had just abandoned, still being processed server-side (Tally serves
+   * one request at a time; our own 60s CLIENT-side give-up tears down our
+   * socket but can't make Tally stop) — confirmed live that chunk 0 could
+   * eat a spurious full-timeout failure that had nothing to do with its own
+   * (tiny, ≤voucherChunkDays-wide) query. That whole problem is now
+   * prevented at the source (fetchVouchersChunked no longer attempts a
+   * whole-range request at all before chunking), so chunk 0 is just an
+   * ordinary chunk again. A modest retry on EVERY chunk (not just chunk 0)
+   * also covers the case of an isolated transient blip on a later chunk,
+   * something a zero-retry chunks design never protected against.
+   *
+   * Checkpointed in Redis after every chunk (see VoucherChunkCheckpoint) —
+   * this is the dominant-cost, longest-running path in the whole extraction
+   * engine (~8 minutes/24 chunks on this project's own 13,312-voucher test
+   * company), and until now a crash/restart partway through it (a deploy, an
+   * OOM kill, a manual restart) meant the next attempt re-fetched every
+   * chunk from scratch, including ones that had already succeeded. On
+   * entry, a prior checkpoint is reused ONLY if its `chunks` plan matches
+   * this call's freshly-computed `chunks` exactly (see this method's own
+   * JSON.stringify comparison below) — a looser match (e.g. "close enough"
+   * date boundaries) risks silently skipping a chunk that was never actually
+   * fetched under THIS plan. The checkpoint is deleted on successful
+   * completion (so it can never be misread as current by a later, unrelated
+   * fetch of the same range) and deliberately left in place on failure/
+   * cancellation, so the next attempt — whether a manual retry or Full
+   * Sync's own `resume` — picks up from the last completed chunk.
+   */
+  private async runChunkedLoop(
+    company: string,
+    dto: ResolvedVouchersDto,
+    chunks: DateChunk[],
+    signal: AbortSignal | undefined,
+    job: ExtractionJob | null | undefined,
+  ): Promise<TallyVoucher[]> {
+    const checkpointKey = this.voucherCheckpointKey(company, dto);
+    const checkpoint = await this.readCache<VoucherChunkCheckpoint>(checkpointKey);
+    const resumable =
+      checkpoint && JSON.stringify(checkpoint.chunks) === JSON.stringify(chunks) ? checkpoint : null;
+    const results: TallyVoucher[] = resumable ? [...resumable.results] : [];
+    const startIndex = resumable ? resumable.completedThrough : 0;
+    if (checkpoint && !resumable) {
+      this.logger.debug(
+        `VOUCHERS ${dto.from}-${dto.to}: a checkpoint exists but its chunk plan no longer ` +
+          'matches this fetch — discarding it and starting fresh.',
+      );
+    }
+    if (startIndex > 0) {
+      this.logger.log(
+        `VOUCHERS ${dto.from}-${dto.to}: resuming from a checkpoint — ${startIndex}/${chunks.length} ` +
+          `chunk(s) already fetched (${results.length} record(s) so far), skipping them.`,
+      );
+    }
+
     for (const [index, chunk] of chunks.entries()) {
+      if (index < startIndex) continue;
       if (signal?.aborted) throw new Error('Extraction cancelled.');
       const startedAt = Date.now();
       const xml = this.builder.buildVouchersRequest(company, chunk.from, chunk.to, dto.voucherType);
-      const raw = await this.connector.post(xml, { retries: 0, signal });
-      const parsed = this.parser.mapVouchers(raw);
+      const raw = await this.connector.post(xml, { retries: this.tally.voucherChunkRetries, signal });
+      const parsed = await this.parserWorker.mapVouchers(raw);
       results.push(...parsed);
       const progressMsg =
         `chunk ${index + 1}/${chunks.length} (${chunk.from}-${chunk.to}): ` +
@@ -152,6 +382,11 @@ export class TransactionExtractionService extends TallyExtractionServiceBase {
       // slightly (a leaked duplicate — see dedupeVouchers — counted more
       // than once mid-flight), never understate it.
       await this.reportProgress(job ?? null, progressMsg, results.length);
+      await this.writeCache(
+        checkpointKey,
+        { chunks, completedThrough: index + 1, results } satisfies VoucherChunkCheckpoint,
+        this.tally.voucherChunkCheckpointTtlSeconds,
+      );
 
       // Pace requests rather than firing the next chunk the instant this one
       // lands — Tally serves one request at a time on hardware that's often
@@ -162,68 +397,17 @@ export class TransactionExtractionService extends TallyExtractionServiceBase {
         await this.sleep(this.tally.chunkDelayMs, signal);
       }
     }
+    await this.deleteCache(checkpointKey);
     return this.filterByVoucherType(this.dedupeVouchers(results), dto.voucherType);
   }
 
-  /**
-   * Confirmed live 2026-08-24: a wide-range company with little or no data
-   * for the requested voucher type still paid the FULL chunked cost —
-   * hundreds of sequential requests, each paced by TallyConfig.chunkDelayMs,
-   * adding up to 45+ minutes across a bulk export's 4 voucher types — purely
-   * to discover there was nothing to find. A single unrestricted request
-   * across the whole range answers just as correctly, and empirically just
-   * as fast, for a sparse company (confirmed: a live probe spanning
-   * 2000-01-01..2026-08-22 for this same company answered in 42ms) —
-   * chunking exists only to keep a request from timing out when there's
-   * genuinely a lot to fetch (see this class's own doc comment), so trying
-   * the cheap path first and falling back to the proven-safe chunked path on
-   * failure is a pure optimization, never a correctness risk: on failure or
-   * timeout, behavior past this point is byte-for-byte identical to before
-   * this method existed — no data is ever silently skipped, only the (still
-   * fully retried via the chunked loop) discovery of it is reordered.
-   *
-   * Deliberately reuses the standard TallyConfig.timeoutMs budget (via
-   * `retries: 0`, no `timeoutMs` override) rather than a new, shorter
-   * tunable — that's exactly the ceiling a single unchunked (in-range)
-   * VOUCHERS request already tolerates today, so a moderately-sized company
-   * that would genuinely finish in, say, 20s isn't wrongly abandoned early
-   * just to save a few seconds on the companies this targets.
-   *
-   * Returns `null` (never an empty array) to signal "no answer — fall back
-   * to chunking," so a genuine zero-record result from a successful
-   * whole-range fetch is never confused with a failed one.
-   */
-  private async tryWholeRangeFetch(
-    company: string,
-    dto: ResolvedVouchersDto,
-    signal: AbortSignal | undefined,
-    job: ExtractionJob | null | undefined,
-  ): Promise<TallyVoucher[] | null> {
-    const startedAt = Date.now();
-    let raw: string;
-    try {
-      const xml = this.builder.buildVouchersRequest(company, dto.from, dto.to, dto.voucherType);
-      raw = await this.connector.post(xml, { retries: 0, signal });
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      const message = err instanceof Error ? err.message : String(err);
-      this.logger.log(
-        `VOUCHERS ${dto.from}-${dto.to}: whole-range attempt failed after ` +
-          `${Date.now() - startedAt}ms (${message}) — falling back to chunked requests.`,
-      );
-      return null;
-    }
-
-    const result = this.filterByVoucherType(
-      this.dedupeVouchers(this.parser.mapVouchers(raw)),
-      dto.voucherType,
-    );
-    const progressMsg =
-      `VOUCHERS ${dto.from}-${dto.to}: whole-range request answered in ` +
-      `${Date.now() - startedAt}ms (${result.length} record(s)) — chunking skipped entirely.`;
-    this.logger.log(`  ${progressMsg}`);
-    await this.reportProgress(job ?? null, progressMsg, result.length);
-    return result;
+  /** Redis key identifying one (company, from, to, voucherType) VOUCHERS
+   *  fetch's checkpoint — see VoucherChunkCheckpoint's doc comment. Shares
+   *  no prefix with TallyFullSyncService's own `tally:full:*` keys (a
+   *  DIFFERENT concern: that's the final, successful snapshot; this is
+   *  transient, in-progress-fetch state that's always deleted on success). */
+  private voucherCheckpointKey(company: string, dto: ResolvedVouchersDto): string {
+    return `tally:ckpt:vouchers:${company}:${dto.from}:${dto.to}:${dto.voucherType ?? 'ALL'}`;
   }
 
   /**

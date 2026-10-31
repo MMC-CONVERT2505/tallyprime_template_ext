@@ -259,20 +259,161 @@ describe('TallyFullSyncService', () => {
     );
   });
 
-  it('marks the job FAILED and rethrows when a master fetch throws', async () => {
+  it('skips a master fetch that fails and continues with every other function, instead of aborting the whole run', async () => {
     const prisma = makePrisma();
     const masters = makeMasters({
       getLedgers: jest.fn().mockRejectedValue(new Error('Tally timed out')),
     });
     const service = new TallyFullSyncService(masters, makeTransactions(), makeConfig(), prisma);
 
-    await expect(service.runFullSync('ABC Ltd')).rejects.toThrow('Tally timed out');
+    const manifest = await service.runFullSync('ABC Ltd');
 
+    // The failed function is recorded, not thrown — every other master type
+    // still ran and was fetched normally.
+    expect(manifest.failedEntities).toEqual({ LEDGERS: 'Tally timed out' });
+    expect(manifest.entityCounts.LEDGERS).toBe(0);
+    expect(manifest.entityCounts.GROUPS).toBe(1);
+    expect(manifest.entityCounts.STOCK_ITEMS).toBe(1);
+    expect(manifest.entityCounts.VOUCHER_TYPES).toBe(1);
+
+    // The audit job still completes as SUCCESS (no PARTIAL value exists in
+    // the Prisma enum) but carries a clear error summary of what was skipped.
     expect(prisma.extractionJob.update).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ status: ExtractionStatus.FAILED, error: 'Tally timed out' }),
+        data: expect.objectContaining({
+          status: ExtractionStatus.SUCCESS,
+          error: expect.stringContaining('LEDGERS'),
+        }),
       }),
     );
+  });
+
+  it('skips a VOUCHERS failure the same way, without discarding already-cached master results', async () => {
+    const redis = makeRedis();
+    const transactions = {
+      getVouchers: jest.fn().mockRejectedValue(new Error('Tally did not respond within 60000ms.')),
+    } as unknown as TransactionExtractionService;
+    const service = new TallyFullSyncService(makeMasters(), transactions, makeConfig(), undefined, redis);
+
+    const manifest = await service.runFullSync('ABC Ltd');
+
+    expect(manifest.failedEntities).toEqual({ VOUCHERS: 'Tally did not respond within 60000ms.' });
+    expect(manifest.entityCounts.VOUCHERS).toBe(0);
+    expect(manifest.entityCounts.LEDGERS).toBe(1);
+    // No misleading empty-array key written for the function that failed.
+    expect(redis.set).not.toHaveBeenCalledWith(
+      'tally:full:ABC Ltd:VOUCHERS:ALL',
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  describe('resume (2026-10-31 Resume Extraction)', () => {
+    it('retries only the entity that failed, reusing every already-succeeded one without calling Tally again', async () => {
+      const redis = makeFakeRedis();
+      const getGroups = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('Tally timed out'))
+        .mockResolvedValueOnce([{ name: 'G1' }]);
+      const masters = makeMasters({ getGroups });
+      const service = new TallyFullSyncService(masters, makeTransactions(), makeConfig(), undefined, redis);
+
+      const first = await service.runFullSync('ABC Ltd');
+      expect(first.failedEntities).toEqual({ GROUPS: 'Tally timed out' });
+      expect(masters.getLedgers).toHaveBeenCalledTimes(1);
+
+      const resumed = await service.runFullSync('ABC Ltd', undefined, undefined, true);
+
+      // GROUPS retried (now succeeds) — everything else reused, not re-called.
+      expect(getGroups).toHaveBeenCalledTimes(2);
+      expect(masters.getLedgers).toHaveBeenCalledTimes(1);
+      expect(masters.getStockItems).toHaveBeenCalledTimes(1);
+      expect(masters.getVoucherTypes).toHaveBeenCalledTimes(1);
+      expect(resumed.failedEntities).toEqual({});
+      expect(resumed.entityCounts.GROUPS).toBe(1); // 0 on the first run, retried successfully here
+      expect(resumed.entityCounts.LEDGERS).toBe(first.entityCounts.LEDGERS); // reused, unchanged
+    });
+
+    it('reuses a successful VOUCHERS result without calling getVouchers again, while retrying a failed master', async () => {
+      const redis = makeFakeRedis();
+      const getUnits = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('boom'))
+        .mockResolvedValueOnce([{ name: 'U1' }]);
+      const masters = makeMasters({ getUnits });
+      const vouchers = [{ voucherType: 'Sales', voucherNumber: 'S-1' }];
+      const transactions = makeTransactions(vouchers);
+      const service = new TallyFullSyncService(masters, transactions, makeConfig(), undefined, redis);
+
+      const first = await service.runFullSync('ABC Ltd');
+      expect(first.failedEntities).toEqual({ UNITS: 'boom' });
+      expect(first.entityCounts.VOUCHERS).toBe(1);
+
+      const resumed = await service.runFullSync('ABC Ltd', undefined, undefined, true);
+
+      expect(transactions.getVouchers).toHaveBeenCalledTimes(1); // not called again
+      expect(getUnits).toHaveBeenCalledTimes(2);
+      expect(resumed.failedEntities).toEqual({});
+      expect(resumed.entityCounts.VOUCHERS).toBe(1);
+      expect(resumed.voucherTypeBreakdown).toEqual({ Sales: 1 });
+    });
+
+    it('honors an explicit fromDate/toDate on the resume call itself, same as a normal run', async () => {
+      const redis = makeFakeRedis();
+      const getGroups = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('boom'))
+        .mockResolvedValueOnce([{ name: 'G1' }]);
+      const masters = makeMasters({ getGroups });
+      const service = new TallyFullSyncService(masters, makeTransactions(), makeConfig(), undefined, redis);
+
+      await service.runFullSync('ABC Ltd', '20250101', '20250630');
+      const resumed = await service.runFullSync('ABC Ltd', '20260101', '20260630', true);
+
+      expect(resumed.dateRange).toEqual({ from: '20260101', to: '20260630' });
+    });
+
+    it('re-resolves the date range fresh on resume rather than reusing a stale prior manifest range', async () => {
+      // Regression coverage for a live incident (2026-10-31): resuming used
+      // to fall back to priorManifest.dateRange whenever both runs omitted
+      // explicit dates — meaning a run started with an outdated/slow range
+      // (e.g. before a date-resolution fix landed) stayed stuck on that
+      // same stale range through every future resume, with no way to ever
+      // pick up a better one. Resolving fresh every time (what this test
+      // proves) self-heals instead.
+      const redis = makeFakeRedis();
+      const getGroups = jest
+        .fn()
+        .mockRejectedValueOnce(new Error('boom'))
+        .mockResolvedValueOnce([{ name: 'G1' }]);
+      const masters = makeMasters({
+        getGroups,
+        resolveDateRange: jest
+          .fn()
+          .mockResolvedValueOnce({ from: '20240401', to: '20261028' }) // the "stale" original resolution
+          .mockResolvedValueOnce({ from: '20241201', to: '20261029' }), // what a fixed/later resolution gives
+      });
+      const service = new TallyFullSyncService(masters, makeTransactions(), makeConfig(), undefined, redis);
+
+      const first = await service.runFullSync('ABC Ltd');
+      expect(first.dateRange).toEqual({ from: '20240401', to: '20261028' });
+
+      const resumed = await service.runFullSync('ABC Ltd', undefined, undefined, true);
+
+      expect(resumed.dateRange).toEqual({ from: '20241201', to: '20261029' });
+    });
+
+    it('behaves like a normal fresh run when resume=true but no prior manifest exists', async () => {
+      const redis = makeFakeRedis();
+      const masters = makeMasters();
+      const service = new TallyFullSyncService(masters, makeTransactions(), makeConfig(), undefined, redis);
+
+      const manifest = await service.runFullSync('Never Synced Ltd', undefined, undefined, true);
+
+      expect(manifest.failedEntities).toEqual({});
+      expect(masters.getGroups).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('start / status / lock (2026-09-19 Full Sync Explorer)', () => {
@@ -321,8 +462,14 @@ describe('TallyFullSyncService', () => {
 
     it('releases the lock on failure too, so a fresh start() succeeds after a FAILED run', async () => {
       const redis = makeFakeRedis();
+      // A master fetch (e.g. getGroups) failing is now tolerated — skipped,
+      // not fatal (see the top-level 'skips a master fetch that fails...'
+      // test) — so this exercises a genuinely unrecoverable failure instead:
+      // getCompanies/resolveDateRange run unconditionally BEFORE any
+      // per-function try/catch, since nothing downstream can proceed without
+      // a resolved date range.
       const masters = makeMasters({
-        getGroups: jest.fn().mockRejectedValue(new Error('boom')),
+        getCompanies: jest.fn().mockRejectedValue(new Error('boom')),
       });
       const service = new TallyFullSyncService(
         masters,
@@ -349,6 +496,88 @@ describe('TallyFullSyncService', () => {
         makeFakeRedis(),
       );
       expect(await service.getStatus('Never Ran Ltd')).toEqual({ status: 'NOT_STARTED' });
+    });
+  });
+
+  describe('live per-function progress (2026-10-31 Full Sync Explorer)', () => {
+    it('reports which function is in progress and which have completed while still RUNNING, then clears it on SUCCESS', async () => {
+      const redis = makeFakeRedis();
+      let resolveStockItems!: (value: unknown[]) => void;
+      const stockItemsPromise = new Promise<unknown[]>((resolve) => {
+        resolveStockItems = resolve;
+      });
+      const masters = makeMasters({
+        getStockItems: jest.fn().mockReturnValue(stockItemsPromise),
+      });
+      const service = new TallyFullSyncService(
+        masters,
+        makeTransactions(),
+        makeConfig(),
+        undefined,
+        redis,
+      );
+
+      await service.start('ABC Ltd');
+      // GROUPS and LEDGERS (both instant mocks) finish; STOCK_ITEMS is stuck.
+      await flushAsync(10);
+
+      const midRun = await service.getStatus('ABC Ltd');
+      expect(midRun.status).toBe('RUNNING');
+      expect(midRun.progress?.current).toBe('STOCK_ITEMS');
+      expect(midRun.progress?.completed).toEqual(['GROUPS', 'LEDGERS']);
+      expect(midRun.progress?.functions).toEqual([
+        'GROUPS',
+        'LEDGERS',
+        'STOCK_ITEMS',
+        'STOCK_GROUPS',
+        'STOCK_CATEGORIES',
+        'UNITS',
+        'CURRENCIES',
+        'GODOWNS',
+        'COST_CENTRES',
+        'COST_CATEGORIES',
+        'VOUCHER_TYPES',
+        'VOUCHERS',
+      ]);
+
+      resolveStockItems([{ name: 'SI1' }]);
+      await flushAsync(15);
+
+      const final = await service.getStatus('ABC Ltd');
+      expect(final.status).toBe('SUCCESS');
+      // A terminal write replaces the whole snapshot — no stale progress left behind.
+      expect(final.progress).toBeUndefined();
+    });
+
+    it('marks a function completed even when it failed — "completed" means moved past, not succeeded', async () => {
+      const redis = makeFakeRedis();
+      let resolveStockGroups!: (value: unknown[]) => void;
+      const stockGroupsPromise = new Promise<unknown[]>((resolve) => {
+        resolveStockGroups = resolve;
+      });
+      const masters = makeMasters({
+        getStockItems: jest.fn().mockRejectedValue(new Error('Tally unreachable')),
+        getStockGroups: jest.fn().mockReturnValue(stockGroupsPromise),
+      });
+      const service = new TallyFullSyncService(
+        masters,
+        makeTransactions(),
+        makeConfig(),
+        undefined,
+        redis,
+      );
+
+      await service.start('ABC Ltd');
+      await flushAsync(10);
+
+      const midRun = await service.getStatus('ABC Ltd');
+      expect(midRun.progress?.current).toBe('STOCK_GROUPS');
+      // STOCK_ITEMS failed, but doFullSync still moved past it.
+      expect(midRun.progress?.completed).toEqual(['GROUPS', 'LEDGERS', 'STOCK_ITEMS']);
+
+      resolveStockGroups([{ name: 'SG1' }]);
+      await flushAsync(15);
+      expect((await service.getStatus('ABC Ltd')).status).toBe('PARTIAL');
     });
   });
 

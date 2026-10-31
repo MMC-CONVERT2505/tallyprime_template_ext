@@ -1,4 +1,4 @@
-import { chunkDateRange } from './date-range-chunker';
+import { chunkDateRange, daysBetween } from './date-range-chunker';
 
 describe('chunkDateRange', () => {
   it('returns a single chunk covering the whole range when it fits within chunkDays', () => {
@@ -50,5 +50,23 @@ describe('chunkDateRange', () => {
 
   it('throws for a non-positive chunkDays', () => {
     expect(() => chunkDateRange('20260401', '20260407', 0)).toThrow('chunkDays must be >= 1');
+  });
+});
+
+describe('daysBetween', () => {
+  it('returns 1 for the same day (inclusive count)', () => {
+    expect(daysBetween('20260401', '20260401')).toBe(1);
+  });
+
+  it('counts both endpoints inclusively', () => {
+    expect(daysBetween('20260401', '20260407')).toBe(7);
+  });
+
+  it('spans a month boundary correctly', () => {
+    expect(daysBetween('20260225', '20260305')).toBe(9); // 25,26,27,28,1,2,3,4,5
+  });
+
+  it('spans a year boundary correctly', () => {
+    expect(daysBetween('20251230', '20260102')).toBe(4); // 30,31,1,2
   });
 });

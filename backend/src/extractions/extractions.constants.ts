@@ -39,8 +39,29 @@ export const EXTRACTION_QUEUE_DEFAULT_JOB_OPTIONS: NonNullable<QueueOptions['def
  * deployment against real Postgres/Redis connection-pool and Tally-fleet
  * capacity, same "bisect against reality" spirit as TallyConfig's tuning.
  */
-export function resolveExtractionWorkerOptions(): Pick<WorkerOptions, 'concurrency'> {
-  return { concurrency: toInt(process.env.EXTRACTION_WORKER_CONCURRENCY, 5) };
+export function resolveExtractionWorkerOptions(): Pick<WorkerOptions, 'concurrency' | 'lockDuration'> {
+  return {
+    concurrency: toInt(process.env.EXTRACTION_WORKER_CONCURRENCY, 5),
+    // BullMQ's own default (30s) assumes a job finishes well within that
+    // window, auto-renewing the lock every lockDuration/2 as long as the
+    // event loop keeps running. Confirmed live 2026-10-31: a VOUCHERS job
+    // against a large company (AJP IMPEX, 15,000+ vouchers) now legitimately
+    // runs tens of minutes under the measured-count chunking strategy (see
+    // TallyConfig.voucherTargetRecordsPerChunk) — small batches on purpose,
+    // not a bug — and a single brief renewal delay (a GC pause parsing a
+    // 20MB+ chunk response, a momentary Redis hiccup) was enough to miss
+    // the 30s window, after which EVERY subsequent renewal attempt fails
+    // ("could not renew lock for job N") because the lock is simply gone.
+    // Worse: that failure surfaces as an UNHANDLED REJECTION from BullMQ's
+    // internal LockManager timer, which crashed this entire process (no app
+    // code was on the call stack to catch it) — see main.ts's new
+    // process-level handlers for the second half of this fix. Raised to 10
+    // minutes: comfortably longer than any single renewal-delay blip, while
+    // still far shorter than a job's total runtime (irrelevant to that
+    // total — auto-renewal is what keeps a long job's lock alive throughout,
+    // not this ceiling).
+    lockDuration: toInt(process.env.EXTRACTION_WORKER_LOCK_DURATION_MS, 600_000),
+  };
 }
 
 /** How many of a connector's most recent SUCCESS jobs of a given type

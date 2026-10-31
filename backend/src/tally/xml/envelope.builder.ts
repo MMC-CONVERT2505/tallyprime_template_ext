@@ -629,6 +629,31 @@ export class EnvelopeBuilder {
   }
 
   /**
+   * Lean Voucher count probe — the same TYPE=Voucher Collection and `$Date`
+   * <FILTER> as buildVouchersRequest, but FETCH-ing only Date and
+   * VoucherTypeName (the one extra field TransactionExtractionService's
+   * client-side voucherType filter needs to count correctly) instead of the
+   * full field list (no ledger/inventory entries, no GST fields, …). Used to
+   * MEASURE how much data a range actually holds before deciding how to
+   * fetch it — see TransactionExtractionService.fetchVouchersChunked's doc
+   * comment for why sizing chunks off a real count beats sizing them off a
+   * fixed day-window guess. Same lean-probe-before-committing pattern
+   * buildLedgerNamesRequest/buildStockItemNamesRequest already use for
+   * AlterID-based master batching, applied here to the one axis (date) that
+   * actually matters for Vouchers.
+   */
+  buildVoucherCountProbeRequest(company: string, fromDate: string, toDate: string): string {
+    const collection = `
+      <COLLECTION NAME="Vouchers In Range" ISINITIALIZE="Yes">
+        <TYPE>Voucher</TYPE>
+        <FETCH>Date</FETCH>
+        <FETCH>VoucherTypeName</FETCH>
+        <FILTER>VoucherDateRangeFilter</FILTER>
+      </COLLECTION>${this.dateRangeFormula(fromDate, toDate)}`;
+    return this.buildCollectionRequest('Vouchers In Range', collection, company);
+  }
+
+  /**
    * The named TDL formula buildVouchersRequest's <FILTER> resolves against —
    * inclusive both ends. `$$Date:"D-Mon-YYYY"` is the one literal-construction
    * syntax confirmed live to actually produce a comparable Date value on this

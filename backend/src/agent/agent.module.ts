@@ -12,6 +12,7 @@ import { TallyDiagnosticsService } from '../tally/tally-diagnostics.service';
 import { TallyHttpClient } from '../tally/tally-http.client';
 import { EnvelopeBuilder } from '../tally/xml/envelope.builder';
 import { TallyResponseParser } from '../tally/xml/response.parser';
+import { XmlParseWorkerService } from '../tally/xml/xml-parse-worker.service';
 import { AgentPairingService } from './agent-pairing.service';
 import { AgentProgressRelay } from './agent-progress-relay.service';
 import { AgentTunnelClient } from './tally-tunnel.client';
@@ -77,6 +78,7 @@ const agentProgressJobRepositoryProvider = {
     { provide: TALLY_CONNECTOR, useExisting: TallyHttpClient },
     EnvelopeBuilder,
     TallyResponseParser,
+    XmlParseWorkerService,
     AgentPairingService,
     AgentProgressRelay,
     agentProgressJobRepositoryProvider,

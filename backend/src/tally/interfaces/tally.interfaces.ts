@@ -85,6 +85,18 @@ export interface TallyLedger {
   bankName: string | null;
   bankAccountNumber: string | null;
   /**
+   * IFSCODE/PAYMENTFAVOURING from the same PAYMENTDETAILS.LIST entry as
+   * bankName/bankAccountNumber (see its doc comment). VERIFIED live:
+   * IFSCODE "HDFC0000968", PAYMENTFAVOURING "Accelero Consultants" (the
+   * payee name tied to the bank account). Optional — unlike this
+   * interface's other fields — so this raw-data-only restoration
+   * (2026-10-30, after the field was accidentally dropped by reverting an
+   * unrelated Zoho-export expansion) doesn't force every object literal
+   * that builds a TallyLedger to also list it.
+   */
+  ifscCode?: string | null;
+  accountHolderName?: string | null;
+  /**
    * Website/CreditLimit/LedgerContact — added 2026-09-05, VERIFIED live
    * (COREDGE.IO INDIA PRIVATE LIMITED): real, flat native Ledger fields, all
    * genuinely populated for only 1 of 1409 real ledgers on this company (a
@@ -239,6 +251,15 @@ export interface TallyLedgerEntry {
    * field/parsing is correct for a company that does set one.
    */
   billCreditPeriodDays: number | null;
+  /**
+   * BILLALLOCATIONS.LIST's own NAME/AMOUNT per allocation — every entry
+   * kept, unlike billCreditPeriodDays above (a payment/credit can apply
+   * against more than one bill). Best-effort, not yet live-verified against
+   * a genuinely non-empty case for the same reason billCreditPeriodDays
+   * isn't (see its doc comment). Optional, same reasoning as
+   * TallyLedger.ifscCode above.
+   */
+  billAllocations?: { name: string | null; amount: number | null }[];
 }
 
 export interface TallyStockItem {

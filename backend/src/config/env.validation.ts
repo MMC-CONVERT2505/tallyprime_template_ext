@@ -61,6 +61,23 @@ export const envValidationSchema = Joi.object({
   // Circuit breaker for a genuinely wedged Tally — see TallyConfig.circuitBreakerThreshold.
   TALLY_CIRCUIT_BREAKER_THRESHOLD: Joi.number().integer().min(1).max(20).default(2),
   TALLY_CIRCUIT_OPEN_MS: Joi.number().integer().min(1000).max(300000).default(15000),
+  // Extra attempts for EVERY VOUCHERS chunk, uniformly — see
+  // TallyConfig.voucherChunkRetries.
+  TALLY_VOUCHER_CHUNK_RETRIES: Joi.number().integer().min(0).max(10).default(1),
+  // Target Voucher record count per chunk — see
+  // TallyConfig.voucherTargetRecordsPerChunk for the live incident (a fixed
+  // day-window size says nothing about how much data actually falls inside
+  // it) this measurement-driven sizing replaces.
+  TALLY_VOUCHER_TARGET_RECORDS_PER_CHUNK: Joi.number().integer().min(10).max(5000).default(250),
+  // How long a VOUCHERS chunk-fetch checkpoint survives in Redis — see
+  // TallyConfig.voucherChunkCheckpointTtlSeconds. A dead-man's switch for an
+  // abandoned/crashed run, not a long-lived cache; deleted immediately on
+  // successful completion.
+  TALLY_VOUCHER_CHUNK_CHECKPOINT_TTL_SECONDS: Joi.number()
+    .integer()
+    .min(60)
+    .max(86400)
+    .default(7200),
 
   // Postgres (Prisma)
   DB_HOST: Joi.string().default('127.0.0.1'),

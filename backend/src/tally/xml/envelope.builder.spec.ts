@@ -286,4 +286,35 @@ describe('EnvelopeBuilder', () => {
       expect(xml).toContain('$$Date:&quot;9-Apr-2026&quot;');
     });
   });
+
+  describe('buildVoucherCountProbeRequest', () => {
+    // Same Collection/$$Date-FILTER shape as buildVouchersRequest, but with
+    // a minimal FETCH list — see TransactionExtractionService.
+    // probeVoucherCount for why: a cheap measurement of how much data a
+    // range holds, not the data itself.
+    it('builds a Voucher collection request with the same date-range filter as buildVouchersRequest', () => {
+      const xml = builder.buildVoucherCountProbeRequest('ABC Ltd', '20250101', '20250131');
+      expect(xml).toContain('<TYPE>Collection</TYPE>');
+      expect(xml).toContain('<TYPE>Voucher</TYPE>');
+      expect(xml).toContain('<FILTER>VoucherDateRangeFilter</FILTER>');
+      expect(xml).toContain(
+        '<SYSTEM TYPE="Formulae" NAME="VoucherDateRangeFilter">$Date &gt;= $$Date:&quot;1-Jan-2025&quot; ' +
+          'AND $Date &lt;= $$Date:&quot;31-Jan-2025&quot;</SYSTEM>',
+      );
+    });
+
+    it('fetches only Date and VoucherTypeName — enough to count and voucherType-filter, nothing more', () => {
+      const xml = builder.buildVoucherCountProbeRequest('ABC Ltd', '20250101', '20250131');
+      expect(xml).toContain('<FETCH>Date</FETCH>');
+      expect(xml).toContain('<FETCH>VoucherTypeName</FETCH>');
+      expect(xml).not.toContain('<FETCH>AllLedgerEntries.List</FETCH>');
+      expect(xml).not.toContain('<FETCH>AllInventoryEntries.List</FETCH>');
+      expect(xml).not.toContain('<FETCH>PartyLedgerName</FETCH>');
+    });
+
+    it('scopes to the company', () => {
+      const xml = builder.buildVoucherCountProbeRequest('ABC Ltd', '20250101', '20250131');
+      expect(xml).toContain('<SVCURRENTCOMPANY>ABC Ltd</SVCURRENTCOMPANY>');
+    });
+  });
 });

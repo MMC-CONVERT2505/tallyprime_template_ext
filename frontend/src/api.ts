@@ -377,16 +377,33 @@ export const bulkExportApi = {
 
 // ── Full Sync Explorer (raw extraction + Zoho mapping preview + debug export) ─
 
-export type FullSyncRunStatus = 'NOT_STARTED' | 'RUNNING' | 'SUCCESS' | 'FAILED';
+export type FullSyncRunStatus = 'NOT_STARTED' | 'RUNNING' | 'SUCCESS' | 'PARTIAL' | 'FAILED';
 
 export interface FullSyncManifest {
   company: string;
   extractedAt: string;
   dateRange: { from: string; to: string };
-  /** Record count per master type, plus a `VOUCHERS` total. */
+  /** Record count per master type, plus a `VOUCHERS` total. A failed entity
+   *  (see `failedEntities`) is counted as 0 here. */
   entityCounts: Record<string, number>;
   voucherTypeBreakdown: Record<string, number>;
   ttlSeconds: number;
+  /** Entity types that failed to extract and were skipped, keyed by entity
+   *  type with the error message — empty when everything succeeded. */
+  failedEntities: Record<string, string>;
+}
+
+/** Live, mid-run progress — only present while status is RUNNING (a
+ *  terminal status always carries a full `manifest` instead). Mirrors
+ *  backend TallyFullSyncService's FullSyncProgress. */
+export interface FullSyncProgress {
+  /** Every function this run attempts, in extraction order. */
+  functions: string[];
+  /** Function names that have finished — succeeded OR failed-and-skipped;
+   *  check the terminal manifest's `failedEntities` for which is which. */
+  completed: string[];
+  /** The function currently being fetched. */
+  current: string;
 }
 
 export interface FullSyncStatus {
@@ -395,6 +412,7 @@ export interface FullSyncStatus {
   finishedAt?: string;
   error?: string;
   manifest?: FullSyncManifest;
+  progress?: FullSyncProgress;
 }
 
 /** Mirrors backend zoho-entity.map.ts's ZohoEntityKey — the 9 Zoho templates
@@ -428,15 +446,25 @@ export interface MappedZohoEntity {
 export const fullSyncApi = {
   /** Fire-and-forget — poll status() until it leaves RUNNING. A real run
    *  against a large company can take several minutes (verified live: ~8min
-   *  for 13k+ vouchers). */
-  start: (params: { company?: string; fromDate?: string; toDate?: string }) =>
-    request<{ status: 'RUNNING' }>('POST', `/tally/full-sync?${qs(params)}`),
+   *  for 13k+ vouchers). `resume: true` re-attempts only the entities that
+   *  failed/weren't reached in the run being resumed, reusing everything
+   *  else's already-cached data instead of starting over from scratch — see
+   *  backend TallyFullSyncService.start's doc comment. */
+  start: (params: { company?: string; fromDate?: string; toDate?: string; resume?: boolean }) =>
+    request<{ status: 'RUNNING' }>(
+      'POST',
+      `/tally/full-sync?${qs({ ...params, resume: params.resume ? 'true' : undefined })}`,
+    ),
   status: (company: string) =>
     request<FullSyncStatus>('GET', `/tally/full-sync/status?${qs({ company })}`),
   /** `entityType` must be one of status().manifest's entityCounts keys, or
    *  `VOUCHERS:<type>` from its voucherTypeBreakdown, or `COMPANY`. */
   data: (params: { company: string; entityType: string }) =>
     request<unknown>('GET', `/tally/full-sync/data?${qs(params)}`),
+  /** All raw cached entities as ONE combined .xlsx (one sheet per
+   *  function), zipped — zero Zoho involvement, unlike excel() below. */
+  rawDataExcelZip: (company: string) =>
+    request<Blob>('GET', `/tally/full-sync/data/excel-zip?${qs({ company })}`, { raw: true }),
   /** Computes and caches all 9 Zoho entities in one call — synchronous
    *  (pure in-memory transform over already-cached data, not a Tally call). */
   map: (company: string) =>

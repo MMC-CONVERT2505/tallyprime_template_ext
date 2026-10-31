@@ -1,5 +1,5 @@
 import { Transform } from 'class-transformer';
-import { IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
+import { IsBooleanString, IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import { ZohoEntityKey } from '../../mapping/zoho-entity.map';
 
 const ZOHO_ENTITY_KEYS: ZohoEntityKey[] = [
@@ -45,6 +45,46 @@ export class ExtractLedgersDto {
   @IsString()
   @Matches(TALLY_DATE, { message: 'toDate must be in YYYYMMDD format, e.g. 20260430' })
   toDate?: string;
+}
+
+/**
+ * Dedicated DTO for `POST /tally/full-sync` rather than reusing
+ * `ExtractLedgersDto` — the global ValidationPipe runs with
+ * `forbidNonWhitelisted: true`, so a `resume` query param rejects with
+ * "property resume should not exist" unless it's declared on whichever DTO
+ * actually binds the request's full query object, regardless of any
+ * separate ad-hoc `@Query('resume')` parameter also reading it (confirmed
+ * live 2026-10-30). Kept separate from `ExtractLedgersDto` rather than
+ * adding `resume` there, since every OTHER route sharing that DTO
+ * (ledgers, stock-items, groups, ...) has no resume concept at all.
+ */
+export class FullSyncStartDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(255)
+  @Transform(trim)
+  company?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(TALLY_DATE, { message: 'fromDate must be in YYYYMMDD format, e.g. 20260401' })
+  fromDate?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(TALLY_DATE, { message: 'toDate must be in YYYYMMDD format, e.g. 20260430' })
+  toDate?: string;
+
+  /**
+   * Re-attempts only the entities that failed/weren't reached in the run
+   * being resumed, reusing everything else's already-cached data — see
+   * TallyFullSyncService.start's doc comment. `@IsBooleanString` (not
+   * `@IsBoolean`) because query params always arrive as strings — "true"/
+   * "false"/"1"/"0", never an actual boolean.
+   */
+  @IsOptional()
+  @IsBooleanString()
+  resume?: string;
 }
 
 export class ExtractVouchersDto {

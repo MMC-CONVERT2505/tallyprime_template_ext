@@ -141,6 +141,76 @@ export interface TallyConfig {
   /** How long the circuit stays open (failing fast) after tripping, before
    *  the next request is allowed through normally to test recovery. */
   circuitOpenMs: number;
+  /**
+   * Extra attempts (beyond the first) for EVERY VOUCHERS chunk, uniformly —
+   * see TransactionExtractionService.runChunkedLoop. Separate from
+   * `maxRetries` (which governs every other Tally call app-wide, including
+   * master batches and the voucher-count probe) so tuning voucher-chunk
+   * patience never accidentally changes probe/master-batch behavior too.
+   *
+   * Superseded on 2026-10-31 a chunk-0-only `wholeRangeRecoveryRetries`
+   * (peaked at 7 extra attempts, ~8 minutes worst case, specifically to
+   * recover from an abandoned whole-range request still draining
+   * server-side — see `voucherTargetRecordsPerChunk` below for how that
+   * whole class of problem is now prevented at the source instead of
+   * recovered from after the fact). A modest, UNIFORM retry per chunk is
+   * both simpler and faster in the worst case (2 attempts × 60s ≈ 2 minutes
+   * per chunk, not ~8), while still covering an isolated transient blip on
+   * ANY chunk, not just the first.
+   */
+  voucherChunkRetries: number;
+  /**
+   * Target number of Voucher records per chunk request — the measurement
+   * TransactionExtractionService.fetchVouchersChunked sizes each chunk's
+   * date window against, instead of a fixed day count.
+   *
+   * Superseded on 2026-10-31 a blind "try the whole range, catch failure,
+   * fall back" gamble (`tryWholeRangeFetch`) guarded only by a chunk-COUNT
+   * ceiling (`wholeRangeMaxChunks`). Confirmed live against a real 2.7-year
+   * range (AJP IMPEX, ~17 chunks at the old fixed chunk size, 15,000+
+   * vouchers total): that gamble had a 100% failure rate, AND widening the
+   * fixed day-window to cut fixed-per-request overhead (the 7→30→60 day
+   * escalation this field replaces) made individual chunks landing in a
+   * dense period correspondingly bigger and riskier — a date-window size
+   * says nothing about how much data actually falls inside it, which is
+   * exactly what determines a chunk's real cost (response size, Tally's
+   * per-voucher ledger/inventory-entry expansion work). This field fixes
+   * that mismatch directly: TransactionExtractionService now probes the
+   * ACTUAL record count for the full requested range first (a cheap,
+   * minimal-field request — see EnvelopeBuilder.buildVoucherCountProbeRequest),
+   * then computes how many chunks are needed (`ceil(totalCount / this)`)
+   * and sizes each one's date window accordingly — small batches sized to
+   * the data that's actually there, not a guess. A range the probe shows
+   * holds fewer than this many records is fetched in a single request
+   * (an INFORMED decision, not a blind one — the old gamble's failure mode
+   * is gone because we already know there's little to fetch). If the probe
+   * itself fails, this falls back to `voucherChunkDays`-sized fixed chunks
+   * (still safe, just not measurement-tuned) rather than ever retrying the
+   * old whole-range gamble. Default 250: deliberately smaller than
+   * `masterBatchSize`'s 300 (Ledgers/StockItems are flatter records;
+   * Vouchers carry nested ledger/inventory entry lists that cost more per
+   * record to expand and transmit) — a conservative starting point, open to
+   * live tuning once per-chunk timing data exists at this value.
+   */
+  voucherTargetRecordsPerChunk: number;
+  /**
+   * How long a VOUCHERS chunk-fetch checkpoint stays valid in Redis before
+   * expiring — see TransactionExtractionService.runChunkedLoop. A checkpoint
+   * records which date-range chunks have already been successfully fetched
+   * for a given (company, from, to, voucherType) combination, so a process
+   * restart/crash partway through a long multi-chunk VOUCHERS fetch (a real
+   * full sync's dominant cost — ~8 minutes/24 chunks on this project's own
+   * 13,312-voucher test company) resumes from the last completed chunk
+   * instead of re-fetching the whole range from scratch. Deleted immediately
+   * on successful completion — this TTL is purely a dead-man's switch for a
+   * run that never finishes at all (crashed, cancelled, or abandoned), not a
+   * cache meant to be read long after the fact. Only ever reused when a
+   * freshly-recomputed chunk plan matches the checkpointed one exactly
+   * (identical boundaries) — any difference (a wider "to" from a day having
+   * passed, a different measured count reshaping the chunks) invalidates it
+   * automatically rather than risking a mismatched resume.
+   */
+  voucherChunkCheckpointTtlSeconds: number;
 }
 
 export interface DatabaseConfig {
@@ -318,6 +388,12 @@ export const buildTallyConfig = (): TallyConfig => {
     stockItemsPeriodScopingEnabled: toBool(process.env.TALLY_STOCK_ITEMS_PERIOD_SCOPING_ENABLED, false),
     circuitBreakerThreshold: toInt(process.env.TALLY_CIRCUIT_BREAKER_THRESHOLD, 2),
     circuitOpenMs: toInt(process.env.TALLY_CIRCUIT_OPEN_MS, 15000),
+    voucherChunkRetries: toInt(process.env.TALLY_VOUCHER_CHUNK_RETRIES, 1),
+    voucherTargetRecordsPerChunk: toInt(process.env.TALLY_VOUCHER_TARGET_RECORDS_PER_CHUNK, 250),
+    voucherChunkCheckpointTtlSeconds: toInt(
+      process.env.TALLY_VOUCHER_CHUNK_CHECKPOINT_TTL_SECONDS,
+      7200,
+    ),
   };
 };
 

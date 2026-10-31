@@ -1,5 +1,8 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ExtractionJob } from '@prisma/client';
+import Redis from 'ioredis';
+import { REDIS_CLIENT } from '../../redis/redis.module';
 import {
   TallyCompany,
   TallyCostCategory,
@@ -14,7 +17,15 @@ import {
   TallyUnit,
   TallyVoucherType,
 } from '../interfaces/tally.interfaces';
-import { ExtractionType, TallyExtractionServiceBase } from './tally-extraction.base';
+import { TALLY_CONNECTOR, TallyConnector } from '../tally-connector.interface';
+import { EnvelopeBuilder } from '../xml/envelope.builder';
+import { TallyResponseParser } from '../xml/response.parser';
+import { XmlParseWorkerService } from '../xml/xml-parse-worker.service';
+import {
+  ExtractionJobRepository,
+  ExtractionType,
+  TallyExtractionServiceBase,
+} from './tally-extraction.base';
 
 const COMPANIES_CACHE_KEY = 'tally:companies';
 const COMPANIES_CACHE_TTL_SECONDS = 15;
@@ -29,6 +40,18 @@ const COMPANIES_CACHE_TTL_SECONDS = 15;
  */
 @Injectable()
 export class MasterExtractionService extends TallyExtractionServiceBase {
+  constructor(
+    @Inject(XmlParseWorkerService) private readonly parserWorker: XmlParseWorkerService,
+    @Inject(EnvelopeBuilder) builder: EnvelopeBuilder,
+    @Inject(TALLY_CONNECTOR) connector: TallyConnector,
+    @Inject(TallyResponseParser) parser: TallyResponseParser,
+    @Inject(ConfigService) config: ConfigService,
+    @Optional() @Inject('EXTRACTION_JOB_REPOSITORY') jobs: ExtractionJobRepository | undefined,
+    @Optional() @Inject(REDIS_CLIENT) redis: Redis | undefined,
+  ) {
+    super(builder, connector, parser, config, jobs, redis);
+  }
+
   async getCompanies(useCache = true): Promise<TallyCompany[]> {
     if (useCache) {
       const cached = await this.readCache<TallyCompany[]>(COMPANIES_CACHE_KEY);
@@ -49,13 +72,23 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
    * Resolves the real date range to fetch for `company`: an explicit
    * fromDate/toDate always wins (returned unchanged, without even looking up
    * the company), otherwise falls back to Tally's own company record
-   * (StartingFrom) through today. This is the exact "StartingFrom .. today"
-   * default TallyFullSyncService.doFullSync and scripts/live-extraction-audit.ts
-   * already relied on inline — pulled out here so every caller (full sync,
-   * voucher extraction, bulk export) shares one answer to "what does 'full
-   * history' mean for this company" instead of each guessing independently.
-   * Each side resolves independently: an explicit fromDate with no toDate
-   * still defaults the end to today, not the other way around.
+   * through today. Pulled out here so every caller (full sync, voucher
+   * extraction, bulk export) shares one answer to "what does 'full history'
+   * mean for this company" instead of each guessing independently. Each side
+   * resolves independently: an explicit fromDate with no toDate still
+   * defaults the end to today, not the other way around.
+   *
+   * Prefers BooksFrom over StartingFrom for the default `from` — confirmed
+   * live 2026-10-30 against a real split company (AJP IMPEX PRIVATE LIMITED
+   * (From 25)) that these two can diverge by MONTHS: StartingFrom read
+   * 20240401 (just that company record's financial-year label) while
+   * BooksFrom read 20241201 (when its books actually start) — defaulting to
+   * StartingFrom meant every VOUCHERS fetch wastefully walked 8 months of
+   * guaranteed-empty date range before reaching any real data, each empty
+   * chunk still paying Tally's full per-request collection-scan overhead
+   * (~7s, confirmed live) for nothing. StartingFrom is kept as a fallback
+   * for a company where BooksFrom is absent, not removed outright — some
+   * Tally installations don't populate it.
    *
    * Existing to fix a real gap, not a hypothetical one: TransactionExtractionService.
    * getVouchers previously required from/to and would otherwise fetch a
@@ -75,7 +108,7 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
       (c) => c.name.trim().toLowerCase() === company.trim().toLowerCase(),
     );
     return {
-      from: fromDate ?? companyInfo?.startingFrom ?? '20000101',
+      from: fromDate ?? companyInfo?.booksFrom ?? companyInfo?.startingFrom ?? '20000101',
       to: toDate ?? this.today(),
     };
   }
@@ -316,7 +349,7 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
     const namesXml = await this.connector.post(this.builder.buildLedgerNamesRequest(company), {
       signal,
     });
-    const allEntries = this.parser.mapLedgers(namesXml);
+    const allEntries = await this.parserWorker.mapLedgers(namesXml);
     const totalCount = allEntries.length;
 
     // Tally's own system-computed ledgers (RESERVEDNAME set — e.g. "Profit &
@@ -371,7 +404,7 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
     if (reserved.length === 0 && totalCount <= batchSize) {
       const xml = this.builder.buildLedgersRequest(company, fromDate, toDate);
       const raw = await this.connector.post(xml, { signal });
-      return this.parser.mapLedgers(raw);
+      return this.parserWorker.mapLedgers(raw);
     }
 
     const batchCount = Math.max(1, Math.ceil(batchable.length / batchSize));
@@ -391,7 +424,7 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
       const alterIdRange = { from: batch[0].alterId, to: batch[batch.length - 1].alterId };
       const xml = this.builder.buildLedgersRequest(company, fromDate, toDate, alterIdRange);
       const raw = await this.connector.post(xml, { retries: 0, signal });
-      const parsed = this.parser.mapLedgers(raw);
+      const parsed = await this.parserWorker.mapLedgers(raw);
       results.push(...parsed);
       const progressMsg =
         `batch ${i / batchSize + 1}/${batchCount} ` +
@@ -427,7 +460,7 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
     const namesXml = await this.connector.post(this.builder.buildStockItemNamesRequest(company), {
       signal,
     });
-    const allEntries = this.parser.mapStockItems(namesXml);
+    const allEntries = await this.parserWorker.mapStockItems(namesXml);
     const totalCount = allEntries.length;
     const batchable = allEntries
       .filter((s): s is TallyStockItem & { alterId: number } => s.alterId !== null)
@@ -451,7 +484,7 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
     if (totalCount <= batchSize) {
       const xml = this.builder.buildStockItemsRequest(company, fromDate, toDate);
       const raw = await this.connector.post(xml, { signal });
-      return this.parser.mapStockItems(raw);
+      return this.parserWorker.mapStockItems(raw);
     }
 
     const batchCount = Math.ceil(batchable.length / batchSize);
@@ -468,7 +501,7 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
       const alterIdRange = { from: batch[0].alterId, to: batch[batch.length - 1].alterId };
       const xml = this.builder.buildStockItemsRequest(company, fromDate, toDate, alterIdRange);
       const raw = await this.connector.post(xml, { retries: 0, signal });
-      const parsed = this.parser.mapStockItems(raw);
+      const parsed = await this.parserWorker.mapStockItems(raw);
       results.push(...parsed);
       const progressMsg =
         `batch ${i / batchSize + 1}/${batchCount} ` +

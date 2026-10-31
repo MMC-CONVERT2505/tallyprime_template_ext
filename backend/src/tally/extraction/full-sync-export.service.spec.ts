@@ -289,4 +289,58 @@ describe('TallyFullSyncExportService', () => {
       await expect(exportService.buildMappedZip(COMPANY)).rejects.toThrow(/currently running/);
     });
   });
+
+  describe('buildRawZip', () => {
+    it('bundles one combined raw-only workbook as a single zip entry', async () => {
+      const redis = makeFakeRedis();
+      seed(redis);
+      const { exportService } = makeServices(redis);
+
+      const buffer = await exportService.buildRawZip(COMPANY);
+      const names = await readZipEntryNames(buffer);
+      expect(names).toEqual(['raw-data.xlsx']);
+    });
+
+    it('never computes or reads the Zoho mapping, even when one is already cached', async () => {
+      const redis = makeFakeRedis();
+      seed(redis);
+      const { mapping, exportService } = makeServices(redis);
+      const mapAllUnlockedSpy = jest.spyOn(mapping, 'mapAllUnlocked');
+      const getMappedSpy = jest.spyOn(mapping, 'getMapped');
+
+      await exportService.buildRawZip(COMPANY);
+
+      expect(mapAllUnlockedSpy).not.toHaveBeenCalled();
+      expect(getMappedSpy).not.toHaveBeenCalled();
+    });
+
+    it('throws when Redis is not configured', async () => {
+      const fullSync = makeFullSync(undefined);
+      const excel = new ExcelGeneratorService();
+      const mapping = new TallyFullSyncMappingService(fullSync, excel, undefined);
+      const exportService = new TallyFullSyncExportService(
+        fullSync,
+        mapping,
+        excel,
+        new ZipService(),
+        undefined,
+      );
+      await expect(exportService.buildRawZip(COMPANY)).rejects.toThrow(BadRequestException);
+    });
+
+    it('throws when full sync has never run for this company', async () => {
+      const redis = makeFakeRedis();
+      const { exportService } = makeServices(redis);
+      await expect(exportService.buildRawZip(COMPANY)).rejects.toThrow(BadRequestException);
+    });
+
+    it('rejects while a full sync is currently running for the same company (shared lock)', async () => {
+      const redis = makeFakeRedis();
+      seed(redis);
+      redis.store.set(`tally:full:lock:${COMPANY}`, 'held-by-the-running-sync');
+      const { exportService } = makeServices(redis);
+
+      await expect(exportService.buildRawZip(COMPANY)).rejects.toThrow(/currently running/);
+    });
+  });
 });
