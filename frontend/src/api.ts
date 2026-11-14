@@ -138,7 +138,27 @@ export type ExtractableType =
   | 'GROUPS'
   | 'COST_CENTRES'
   | 'VOUCHERS'
-  | 'RAW';
+  | 'RAW'
+  // Added 2026-11-04 — the remaining standard master types, now dispatchable
+  // as individual queued jobs via TallyDirectPanel.
+  | 'STOCK_GROUPS'
+  | 'STOCK_CATEGORIES'
+  | 'UNITS'
+  | 'CURRENCIES'
+  | 'GODOWNS'
+  | 'COST_CATEGORIES'
+  | 'VOUCHER_TYPES'
+  // Added 2026-11-13, reworked twice the same day — DERIVED from
+  // Ledgers+Groups (fetched directly, then filtered or enriched), not a
+  // single raw Tally Collection the way every other type here is. Still
+  // the RAW TallyLedger fields, not reshaped into any Zoho column scheme:
+  // COA = every ledger enriched with its resolved `under`; CUSTOMER/
+  // VENDOR = filtered to Sundry Debtors/Sundry Creditors. Independent of
+  // any Full Sync having run — available from Tally Direct in roughly one
+  // Ledgers-fetch's worth of time instead of the ~8 minute full sync.
+  | 'COA'
+  | 'CUSTOMER'
+  | 'VENDOR';
 export type MasterType = 'COMPANIES' | 'LEDGERS' | 'STOCK_ITEMS' | 'GROUPS' | 'COST_CENTRES';
 
 /** Job types the backend can turn into a Zoho-import-ready Excel download —
@@ -311,6 +331,11 @@ export const tallyJobsApi = {
     request<{ id: string; status: string }>('POST', '/tally/jobs', { body }),
   status: (id: string) => request<ExtractionJob>('GET', `/tally/jobs/${id}`),
   result: (id: string) => request<unknown>('GET', `/tally/jobs/${id}/result`),
+  /** The same job's result as a one-sheet .xlsx (dynamic columns, not a
+   *  Zoho template) — only meaningful for a tabular (array) result; the
+   *  backend rejects Probe/RAW-report jobs with a clear error instead of
+   *  fabricating a one-row sheet. */
+  excel: (id: string) => request<Blob>('GET', `/tally/jobs/${id}/excel`, { raw: true }),
 };
 
 // ── Extractions (job API) ────────────────────────────────────────────────

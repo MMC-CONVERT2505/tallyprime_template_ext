@@ -156,6 +156,9 @@ describe('full Tally -> Zoho export pipeline (all 9 templates)', () => {
   describe('COA.xlsx (Chart of Accounts)', () => {
     it('excludes Customer/Vendor-bound ledgers and correctly classifies the rest', async () => {
       const sheet = await loadSheet(buffers['COA.xlsx'], 'sample_accounts');
+      // The 9 columns through "Debit or Credit" are Zoho's own real COA.xlsx
+      // template; everything after is appended review-only data (added
+      // 2026-11-11 — see ledger.mapper.ts's ZohoAccountRow doc comment).
       expect(headerRow(sheet)).toEqual([
         'Account Name',
         'Account Code',
@@ -166,6 +169,23 @@ describe('full Tally -> Zoho export pipeline (all 9 templates)', () => {
         'Currency',
         'Opening Balance',
         'Debit or Credit',
+        'Master ID',
+        'Under',
+        'HSN/SAC Details',
+        'HSN/SAC',
+        'HSN/SAC Description',
+        'GST Rate Details',
+        'Taxability Type',
+        'GST Rate',
+        'GST Rate Breakdown',
+        'Type of Supply',
+        'IFSC Code',
+        'Account Holder Name',
+        'Branch',
+        'SWIFT Code',
+        'BSR Code',
+        'Bank Name',
+        'Bank Account Number',
       ]);
       expect(sheet.rowCount).toBe(3); // header + Office Rent + HDFC Bank Current A/c
 

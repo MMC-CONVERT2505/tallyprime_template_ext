@@ -72,6 +72,20 @@ export function dispatchExtraction(
       return masters.getGroups(payload.company as string | undefined);
     case 'costCentres':
       return masters.getCostCentres(payload.company as string | undefined);
+    case 'stockGroups':
+      return masters.getStockGroups(payload.company as string | undefined);
+    case 'stockCategories':
+      return masters.getStockCategories(payload.company as string | undefined);
+    case 'units':
+      return masters.getUnits(payload.company as string | undefined);
+    case 'currencies':
+      return masters.getCurrencies(payload.company as string | undefined);
+    case 'godowns':
+      return masters.getGodowns(payload.company as string | undefined);
+    case 'costCategories':
+      return masters.getCostCategories(payload.company as string | undefined);
+    case 'voucherTypes':
+      return masters.getVoucherTypes(payload.company as string | undefined);
     case 'vouchers':
       return transactions.getVouchers(
         payload as unknown as ExtractVouchersDto,

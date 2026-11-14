@@ -18,6 +18,18 @@ export const TUNNEL_ACTIONS = [
   'costCentres',
   'vouchers',
   'raw',
+  // The remaining standard master types (2026-11-04) — MasterExtractionService
+  // has always had these methods (used by the direct GET /tally/* routes);
+  // they just weren't reachable through the queued-job/tunnel dispatch path
+  // until now. See extraction-action.map.ts's TYPE_TO_ACTION for the
+  // ExtractionType pairing.
+  'stockGroups',
+  'stockCategories',
+  'units',
+  'currencies',
+  'godowns',
+  'costCategories',
+  'voucherTypes',
 ] as const;
 
 export type TunnelAction = (typeof TUNNEL_ACTIONS)[number];

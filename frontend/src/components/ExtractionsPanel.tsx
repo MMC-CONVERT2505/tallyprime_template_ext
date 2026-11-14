@@ -15,7 +15,7 @@ import { useSelectedCompany } from '../SelectedCompanyContext';
 import { ErrorBanner, JsonView } from './JsonView';
 import { ResultView } from './ResultView';
 import { IconChevronRight, IconExtract } from './Icons';
-import { EmptyState, Spinner } from './ui';
+import { EmptyState, saveBlob, Spinner } from './ui';
 
 type BulkRowAction = 'download' | 'retry' | 'delete';
 
@@ -75,17 +75,6 @@ const MASTER_TYPES: MasterType[] = ['COMPANIES', 'LEDGERS', 'STOCK_ITEMS', 'GROU
  *  hyphenated value straight through and got a 400 back on every submit. */
 function toTallyDate(isoDate: string): string {
   return isoDate.replaceAll('-', '');
-}
-
-/** Fires a downloaded Blob as a file save — shared by the job-status card's
- *  "Download Excel" and the job list's per-row quick-download. */
-function saveBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
 }
 
 export function ExtractionsPanel() {

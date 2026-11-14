@@ -1,6 +1,8 @@
 import { TallyLedger } from '../tally/interfaces/tally.interfaces';
 import { GroupHierarchyResolver } from './group-hierarchy.resolver';
 import {
+  formatAdditionalAddresses,
+  formatYesNo,
   resolveGstTreatment,
   resolveOpeningBalanceMagnitude,
   resolvePaymentTerms,
@@ -53,6 +55,47 @@ export interface ZohoVendorRow {
   /** Added 2026-09-05 — see customer.mapper.ts's identical fields. */
   Website: string;
   'Conact Display Name': string;
+  /** Everything below added 2026-11-11 — see customer.mapper.ts's identical
+   *  columns' doc comment for the full live-verification evidence and the
+   *  two requested fields deliberately NOT present ("Company Bank"/"Buyer/
+   *  Lessee Type"). */
+  'Master ID': number | '';
+  Fax: string;
+  'CC Email': string;
+  'Default WhatsApp No': string;
+  'Additional Addresses': string;
+  'Is TDS Deductible': string;
+  'TDS Deductee Type': string;
+  'TDS Special Rate': number | '';
+  'Deduct TDS in Same Voucher': string;
+  'Is TCS Applicable': string;
+  'Apply Cost Centres for Ledgers': string;
+  'MSME Enterprise Type': string;
+  'UDYAM Registration Number': string;
+  'MSME Activity Type': string;
+  'Tally Notes': string;
+  'IFSC Code': string;
+  'Account Holder Name': string;
+  Branch: string;
+  'SWIFT Code': string;
+  'BSR Code': string;
+  'Transaction Type': string;
+  /** See customer.mapper.ts's identical column's doc comment — same
+   *  reasoning, same live verification (0 genuine overrides across all
+   *  8,195 real ledgers on this company). */
+  'TDS Percentage': number | '';
+  /** Added 2026-11-14 — see customer.mapper.ts's identical columns' doc
+   *  comment (same TallyLedger fields, same live verification against the
+   *  real "3C SALES & SERVICE PRIVATE LIMITED" vendor this was requested
+   *  from: GSTDETAILS.LIST confirmed genuinely empty via a wildcard dump,
+   *  wired up anyway for any vendor that does have a rate configured). */
+  'Tax Rate': number | '';
+  'Taxability Type': string;
+  /** Added 2026-11-14 — see customer.mapper.ts's identical columns' doc
+   *  comment (same live verification: "Natur Tec India Pvt Ltd
+   *  (COMPOSTABLE GRANULE )", hsnCode "39206999"). */
+  'HSN/SAC': string;
+  'HSN/SAC Description': string;
 }
 
 /** Hardcoded — see customer.mapper.ts's identical constant doc comment for
@@ -100,6 +143,32 @@ export class VendorMapper {
       'Bank Account Number': ledger.bankAccountNumber ?? '',
       Website: ledger.website ?? '',
       'Conact Display Name': ledger.contactPersonName ?? '',
+      'Master ID': ledger.masterId ?? '',
+      Fax: ledger.fax ?? '',
+      'CC Email': ledger.emailCc ?? '',
+      'Default WhatsApp No': ledger.defaultWhatsAppContactLabel ?? '',
+      'Additional Addresses': formatAdditionalAddresses(ledger.additionalAddresses),
+      'Is TDS Deductible': formatYesNo(ledger.isTdsApplicable),
+      'TDS Deductee Type': ledger.tdsDeducteeType ?? '',
+      'TDS Special Rate': ledger.tdsSpecialRate ?? '',
+      'Deduct TDS in Same Voucher': formatYesNo(ledger.deductTdsInSameVoucher),
+      'Is TCS Applicable': formatYesNo(ledger.isTcsApplicable),
+      'Apply Cost Centres for Ledgers': formatYesNo(ledger.applyCostCentres),
+      'MSME Enterprise Type': ledger.msmeEnterpriseType ?? '',
+      'UDYAM Registration Number': ledger.msmeUdyamRegistrationNumber ?? '',
+      'MSME Activity Type': ledger.msmeActivityType ?? '',
+      'Tally Notes': ledger.notes ?? '',
+      'IFSC Code': ledger.ifscCode ?? '',
+      'Account Holder Name': ledger.accountHolderName ?? '',
+      Branch: ledger.branchName ?? '',
+      'SWIFT Code': ledger.swiftCode ?? '',
+      'BSR Code': ledger.bsrCode ?? '',
+      'Transaction Type': ledger.transactionType ?? '',
+      'TDS Percentage': ledger.tdsSpecialRate ? ledger.tdsSpecialRate : '',
+      'Tax Rate': ledger.gstRate ?? '',
+      'Taxability Type': ledger.gstTaxability ?? '',
+      'HSN/SAC': ledger.hsnCode ?? '',
+      'HSN/SAC Description': ledger.hsnDescription ?? '',
     };
   }
 }

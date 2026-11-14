@@ -25,6 +25,28 @@ enum ExtractionType {
   COST_CATEGORIES
   VOUCHER_TYPES
   FULL_SYNC
+  /// Added 2026-11-13, reworked the same day once the user clarified they
+  /// wanted raw Tally fields, not a Zoho column scheme: fetches
+  /// Ledgers+Groups directly (no full sync required) and either enriches
+  /// (COA: every ledger + resolved `under`) or filters (CUSTOMER/VENDOR:
+  /// parent resolves to Sundry Debtors/Sundry Creditors) — see
+  /// extraction-action.map.ts's DERIVED_LEDGER_TYPES doc comment. Local-mode
+  /// only (ExtractionsProcessor.dispatch throws a clear error for agent-mode
+  /// — the Ledgers+Groups cross-reference happens on this backend, not the
+  /// remote connector).
+  COA
+  CUSTOMER
+  VENDOR
+  /// Added 2026-11-14 at QA's request, REMOVED 2026-11-14 (same day) at the
+  /// user's request — the Tally Direct "Ledger Groups" card and its backend
+  /// dispatch code (ExtractionsProcessor.dispatchCombinedMaster,
+  /// extraction-action.map.ts's COMBINED_MASTER_TYPES) are gone. Kept here,
+  /// not dropped via a migration, since existing `extraction_jobs` rows of
+  /// this type are just inert history now — removing a Postgres enum value
+  /// requires recreating the whole type (see migration
+  /// 20260808130000_remove_create_ledger_write for that pattern), which
+  /// wasn't worth doing for 14 rows of retired job history.
+  LEDGER_GROUPS
 }
 
 enum ExtractionStatus {

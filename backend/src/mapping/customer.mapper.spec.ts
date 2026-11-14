@@ -163,4 +163,60 @@ describe('CustomerMapper', () => {
     expect(row['Credit Limit']).toBe('');
     expect(row['Conact Display Name']).toBe('');
   });
+
+  // Columns below added 2026-11-11 — see VendorMapper's identical columns'
+  // spec for the fuller coverage (both mappers share the same new-field
+  // wiring); this is a lighter spot-check specific to Customer.xlsx, which
+  // — unlike Vendor.xlsx — had NO bank columns at all before this pass.
+  it('maps Master ID/bank fields (Customer.xlsx had no bank columns at all before this pass) — real ledger "AU SF BANK A/C-2502263464485927", MasterID 38264', () => {
+    const [row] = mapper.toCustomerRows([
+      {
+        ...baseLedger,
+        masterId: 38264,
+        ifscCode: 'AUBL0002634',
+        branchName: 'Golf Course Road',
+        swiftCode: 'AUBLINBBXXX',
+        bsrCode: '002634',
+        accountHolderName: 'AJP IMPEX PVT LTD',
+      },
+    ]);
+    expect(row['Master ID']).toBe(38264);
+    expect(row['IFSC Code']).toBe('AUBL0002634');
+    expect(row.Branch).toBe('Golf Course Road');
+    expect(row['SWIFT Code']).toBe('AUBLINBBXXX');
+    expect(row['BSR Code']).toBe('002634');
+    expect(row['Account Holder Name']).toBe('AJP IMPEX PVT LTD');
+  });
+
+  it('formats TDS/TCS/cost-centre booleans as Yes/No text and maps MSME/contact fields, same convention as VendorMapper', () => {
+    const [row] = mapper.toCustomerRows([
+      {
+        ...baseLedger,
+        isTdsApplicable: false,
+        isTcsApplicable: true,
+        defaultWhatsAppContactLabel: 'Primary Mobile No.',
+        msmeEnterpriseType: 'Micro',
+      },
+    ]);
+    expect(row['Is TDS Deductible']).toBe('No');
+    expect(row['Is TCS Applicable']).toBe('Yes');
+    expect(row['Default WhatsApp No']).toBe('Primary Mobile No.');
+    expect(row['MSME Enterprise Type']).toBe('Micro');
+  });
+
+  // Added 2026-11-12 — writes into Zoho's own real "TDS Percentage" column,
+  // but ONLY for a genuine non-zero override: VERIFIED live across all
+  // 8,195 real ledgers on this company that tdsSpecialRate is uniformly 0
+  // (not one genuine override configured anywhere), and Tally's raw XML
+  // always carries "0" rather than an empty tag for this field — so 0 can't
+  // be told apart from "never configured." Writing it as a flat percentage
+  // would wrongly claim "0% TDS always applies" for every vendor.
+  it('writes TDS Percentage only for a genuine non-zero tdsSpecialRate override, leaving it blank for the ubiquitous 0', () => {
+    const [zero, nonZero] = mapper.toCustomerRows([
+      { ...baseLedger, name: 'No Override', tdsSpecialRate: 0 },
+      { ...baseLedger, name: 'Lower Deduction Cert', tdsSpecialRate: 2 },
+    ]);
+    expect(zero['TDS Percentage']).toBe('');
+    expect(nonZero['TDS Percentage']).toBe(2);
+  });
 });

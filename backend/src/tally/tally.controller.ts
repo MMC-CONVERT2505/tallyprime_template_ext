@@ -12,6 +12,8 @@ import {
   StreamableFile,
 } from '@nestjs/common';
 import { Response } from 'express';
+import { ExcelGeneratorService } from '../excel/excel-generator.service';
+import { sanitizeSheetName } from '../excel/sheet-name.util';
 import { CreateTallyJobDto } from './dto/create-tally-job.dto';
 import {
   ExtractLedgersDto,
@@ -54,6 +56,7 @@ export class TallyController {
     private readonly fullSync: TallyFullSyncService,
     private readonly fullSyncMapping: TallyFullSyncMappingService,
     private readonly fullSyncExport: TallyFullSyncExportService,
+    private readonly excel: ExcelGeneratorService,
   ) {}
 
   /**
@@ -358,6 +361,59 @@ export class TallyController {
   @Get('jobs/:id/result')
   jobResult(@Param('id') id: string) {
     return this.jobs.getResult(id);
+  }
+
+  /**
+   * The same job's result as a one-sheet .xlsx — Tally Direct's "download
+   * what I just ran" counterpart to the Extractions tab's Zoho-template
+   * download (which this project deliberately doesn't replicate here: a
+   * Tally Direct job's result is a raw TallyLedger[]/TallyGroup[]/... array,
+   * not Zoho-import-shaped rows, so this reuses the Full Sync Explorer's
+   * same dynamic-header debug-sheet builder instead of writeIntoTemplate —
+   * see ExcelGeneratorService.buildDebugWorkbook). Only meaningful for a
+   * tabular (array) result; Probe/RAW-report jobs return a single object,
+   * not a record list, so this fails loudly for those rather than
+   * fabricating a one-row sheet nobody asked for.
+   */
+  @Get('jobs/:id/excel')
+  async jobExcel(@Param('id') id: string, @Res({ passthrough: true }) res: Response) {
+    const job = await this.jobs.getStatus(id);
+    const result = await this.jobs.getResult(id);
+    if (!Array.isArray(result)) {
+      throw new BadRequestException(
+        `Job ${id} (${job.type}) result isn't a list of records — only tabular results ` +
+          '(every master/voucher type; not Probe or the raw-report escape hatch) can be exported as Excel.',
+      );
+    }
+    const rows = result as Record<string, unknown>[];
+    // Same "(no records)" fallback as TallyFullSyncExportService's raw
+    // sheets — a genuinely empty result still downloads as a valid sheet,
+    // not a blank/malformed header row.
+    const headers = rows.length > 0 ? this.deriveDynamicHeaders(rows) : ['(no records)'];
+    const sheetName = sanitizeSheetName(job.type, new Set());
+    const buffer = await this.excel.buildDebugWorkbook([{ name: sheetName, headers, rows }]);
+    res.set({
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="${this.sanitizeFilename(job.company ?? job.type)}-${job.type}.xlsx"`,
+    });
+    return new StreamableFile(buffer);
+  }
+
+  /** Union of keys across every row, in first-seen order — same convention
+   *  as TallyFullSyncExportService's identical private helper (a field
+   *  that's occasionally absent on some rows shouldn't lose its column). */
+  private deriveDynamicHeaders(rows: Record<string, unknown>[]): string[] {
+    const seen = new Set<string>();
+    const headers: string[] = [];
+    for (const row of rows) {
+      for (const key of Object.keys(row)) {
+        if (!seen.has(key)) {
+          seen.add(key);
+          headers.push(key);
+        }
+      }
+    }
+    return headers;
   }
 
   /** Filesystem/header-safe filename segment — mirrors

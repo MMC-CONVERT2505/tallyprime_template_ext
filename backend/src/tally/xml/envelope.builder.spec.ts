@@ -65,6 +65,28 @@ describe('EnvelopeBuilder', () => {
     expect(xml).toContain('<NATIVEMETHOD>PAYMENTDETAILS.LIST</NATIVEMETHOD>');
   });
 
+  it('requests MasterID/alias/bank-configuration/HSN/GST fields added 2026-11-04', () => {
+    const xml = builder.buildLedgersRequest('ABC Ltd');
+    expect(xml).toContain('<NATIVEMETHOD>MasterID</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LANGUAGENAME.LIST</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>IFSCODE</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>BRANCHNAME</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>SWIFTCODE</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>BANKACCHOLDERNAME</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>BANKBSRCODE</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>CLIENTCODE</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>GSTTYPEOFSUPPLY</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>HSNDETAILS.LIST</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>GSTDETAILS.LIST</NATIVEMETHOD>');
+  });
+
+  it('never adds a third inline XML comment inside the Lean Ledgers collection body (live-confirmed fragility — see buildLedgersRequest\'s doc comment)', () => {
+    const xml = builder.buildLedgersRequest('ABC Ltd');
+    const collectionBody = xml.slice(xml.indexOf('<COLLECTION NAME="Lean Ledgers"'), xml.indexOf('</COLLECTION>'));
+    const commentCount = (collectionBody.match(/<!--/g) ?? []).length;
+    expect(commentCount).toBeLessThanOrEqual(2);
+  });
+
   it('scopes ledger balances to a period via SVFROMDATE/SVTODATE when supplied', () => {
     const xml = builder.buildLedgersRequest('ABC Ltd', '20260401', '20260430');
     expect(xml).toContain('<SVFROMDATE>20260401</SVFROMDATE>');
@@ -92,68 +114,82 @@ describe('EnvelopeBuilder', () => {
     expect(xml).toContain('<SVTODATE>20260430</SVTODATE>');
   });
 
-  it('builds a lean cost centre collection request scoped to a company', () => {
+  it('builds a lean cost centre collection request scoped to a company, including MasterID/Category', () => {
     const xml = builder.buildCostCentresRequest('ABC Ltd');
     expect(xml).toContain('<TYPE>CostCentre</TYPE>');
     expect(xml).toContain('<SVCURRENTCOMPANY>ABC Ltd</SVCURRENTCOMPANY>');
     expect(xml).toContain('<NATIVEMETHOD>Name</NATIVEMETHOD>');
     expect(xml).toContain('<NATIVEMETHOD>Parent</NATIVEMETHOD>');
     expect(xml).toContain('<NATIVEMETHOD>AlterID</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>MasterID</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>Category</NATIVEMETHOD>');
   });
 
   describe('remaining master types (2026-09-19 comprehensive-extraction pass)', () => {
-    it('builds a lean stock group collection request', () => {
+    it('builds a lean stock group collection request, including MasterID/HSN/GST fields', () => {
       const xml = builder.buildStockGroupsRequest('ABC Ltd');
       expect(xml).toContain('<TYPE>StockGroup</TYPE>');
       expect(xml).toContain('<SVCURRENTCOMPANY>ABC Ltd</SVCURRENTCOMPANY>');
       expect(xml).toContain('<NATIVEMETHOD>Name</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>Parent</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>AlterID</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>MasterID</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>HSNDETAILS.LIST</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>GSTDETAILS.LIST</NATIVEMETHOD>');
     });
 
-    it('builds a lean stock category collection request', () => {
+    it('builds a lean stock category collection request, including MasterID', () => {
       const xml = builder.buildStockCategoriesRequest('ABC Ltd');
       expect(xml).toContain('<TYPE>StockCategory</TYPE>');
       expect(xml).toContain('<NATIVEMETHOD>Name</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>Parent</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>MasterID</NATIVEMETHOD>');
     });
 
-    it('builds a lean unit collection request', () => {
+    it('builds a lean unit collection request, including MasterID', () => {
       const xml = builder.buildUnitsRequest('ABC Ltd');
       expect(xml).toContain('<TYPE>Unit</TYPE>');
       expect(xml).toContain('<NATIVEMETHOD>Name</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>OriginalName</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>IsSimpleUnit</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>DecimalPlaces</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>MasterID</NATIVEMETHOD>');
     });
 
-    it('builds a lean currency collection request', () => {
+    it('builds a lean currency collection request, including MasterID', () => {
       const xml = builder.buildCurrenciesRequest('ABC Ltd');
       expect(xml).toContain('<TYPE>Currency</TYPE>');
       expect(xml).toContain('<NATIVEMETHOD>Name</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>OriginalName</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>ExpandedSymbol</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>MasterID</NATIVEMETHOD>');
     });
 
-    it('builds a lean godown collection request', () => {
+    it('builds a lean godown collection request, including MasterID/ADDRESS.LIST', () => {
       const xml = builder.buildGodownsRequest('ABC Ltd');
       expect(xml).toContain('<TYPE>Godown</TYPE>');
       expect(xml).toContain('<NATIVEMETHOD>Name</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>Parent</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>MasterID</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>ADDRESS.LIST</NATIVEMETHOD>');
     });
 
-    it('builds a lean cost category collection request', () => {
+    it('builds a lean cost category collection request, including MasterID', () => {
       const xml = builder.buildCostCategoriesRequest('ABC Ltd');
       expect(xml).toContain('<TYPE>CostCategory</TYPE>');
       expect(xml).toContain('<NATIVEMETHOD>Name</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>AlterID</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>MasterID</NATIVEMETHOD>');
     });
 
-    it('builds a lean voucher type collection request', () => {
+    it('builds a lean voucher type collection request, including MasterID/NumberingMethod/ISDEEMEDPOSITIVE', () => {
       const xml = builder.buildVoucherTypesRequest('ABC Ltd');
       expect(xml).toContain('<TYPE>VoucherType</TYPE>');
       expect(xml).toContain('<NATIVEMETHOD>Name</NATIVEMETHOD>');
       expect(xml).toContain('<NATIVEMETHOD>Parent</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>MasterID</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>NumberingMethod</NATIVEMETHOD>');
+      expect(xml).toContain('<NATIVEMETHOD>ISDEEMEDPOSITIVE</NATIVEMETHOD>');
     });
 
     it('every new request stays a single Collection per TDLMESSAGE — this Tally build has shown fragility with multiple <COLLECTION> blocks in one message', () => {
@@ -177,6 +213,10 @@ describe('EnvelopeBuilder', () => {
     expect(xml).toContain('<SVCURRENTCOMPANY>ABC Ltd</SVCURRENTCOMPANY>');
     expect(xml).toContain('<NATIVEMETHOD>Name</NATIVEMETHOD>');
     expect(xml).toContain('<NATIVEMETHOD>Parent</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>AlterID</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>MasterID</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>HSNDETAILS.LIST</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>GSTDETAILS.LIST</NATIVEMETHOD>');
   });
 
   it('builds a cheap Name+AlterID ledger request with no balance fields', () => {

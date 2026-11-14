@@ -129,12 +129,25 @@ describe('xml.utils', () => {
     });
 
     it('strips Tally\'s non-standard "&#N; " level marker on built-in group references', () => {
-      // Observed live: Tally sends this as literal text (not a real numeric
-      // character reference the XML parser decodes) on PARENT fields that
-      // point at a built-in top-level group like "Primary".
+      // Observed live on PARENT fields that point at a built-in top-level
+      // group like "Primary" — `&#4; Primary` in Tally's raw response.
       expect(readText('&#4; Primary')).toBe('Primary');
       expect(readText({ '#text': '&#4; Primary' })).toBe('Primary');
       expect(readText('&#1; Primary')).toBe('Primary'); // marker digit may vary
+    });
+
+    // Added 2026-11-10 — the shared XMLParser now has htmlEntities:true (see
+    // response.parser.ts's doc comment for the real bug this fixes: a
+    // genuine trailing CRLF in a Group's PARENT field was previously left as
+    // literal undecoded "&#13;&#10;" text). That means `&#4;` now reaches
+    // readText as an ACTUAL control character (fast-xml-parser decodes it
+    // before readText ever sees it), not the literal 4-character text above
+    // — this covers that decoded form too, so the marker still strips
+    // correctly post-decode.
+    it('also strips the level marker once it has been decoded into a real control character', () => {
+      const decoded = String.fromCharCode(4) + ' Primary';
+      expect(readText(decoded)).toBe('Primary');
+      expect(readText({ '#text': decoded })).toBe('Primary');
     });
   });
 

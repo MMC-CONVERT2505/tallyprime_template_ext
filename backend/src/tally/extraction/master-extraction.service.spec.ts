@@ -185,6 +185,82 @@ describe('MasterExtractionService', () => {
       );
       expect(connector.post).not.toHaveBeenCalled();
     });
+
+    // Same "GST Rate Setup" report/mechanism as getStockGroups (see that
+    // describe block and TallyStockItem.effectiveGstTaxability's doc
+    // comment) — a Stock Item inherits from its Stock Group the same way a
+    // Stock Group inherits from Company.
+    it('backfills effectiveGst* from the "GST Rate Setup" report only for items that have no own explicit GST classification', async () => {
+      const stockItemsXml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<STOCKITEM><NAME>Widget A</NAME><PARENT>Finished Goods</PARENT><ALTERID>1</ALTERID></STOCKITEM>' +
+        '<STOCKITEM><NAME>Garbage Bags in Kgs.</NAME><PARENT>Consumables</PARENT><ALTERID>2</ALTERID>' +
+        '<GSTDETAILS.LIST><TAXABILITY>Taxable</TAXABILITY>' +
+        '<STATEWISEDETAILS.LIST><STATENAME>Any</STATENAME>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>IGST</GSTRATEDUTYHEAD><GSTRATE>18</GSTRATE></RATEDETAILS.LIST>' +
+        '</STATEWISEDETAILS.LIST></GSTDETAILS.LIST>' +
+        '<HSNDETAILS.LIST><HSNCODE>3923</HSNCODE></HSNDETAILS.LIST>' +
+        '</STOCKITEM>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const gstRateSetupXml =
+        '<ENVELOPE>' +
+        '<GSTMASTERDISPNAME>Widget A</GSTMASTERDISPNAME>' +
+        '<GSTRATETAXTYPE>(Taxable)</GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE>(18 %)</GSTRATEIGSTRATE>' +
+        '<HSNSACCODE></HSNSACCODE>' +
+        '</ENVELOPE>';
+      // fetchStockItemsBatched always makes a names+AlterID pass before the
+      // real fetch (see its doc comment) — reusing stockItemsXml for it is
+      // fine, since mapStockItems only needs NAME/ALTERID out of that pass.
+      const connectorPost = jest
+        .fn()
+        .mockResolvedValueOnce(stockItemsXml)
+        .mockResolvedValueOnce(stockItemsXml)
+        .mockResolvedValueOnce(gstRateSetupXml);
+      const { service } = makeService({ connectorPost });
+
+      const result = await service.getStockItems('ABC Ltd');
+
+      const widgetA = result.find((s) => s.name === 'Widget A');
+      expect(widgetA?.gstTaxability).toBeNull();
+      expect(widgetA).toMatchObject({
+        effectiveGstTaxability: 'Taxable',
+        effectiveGstRate: 18,
+        effectiveHsnCode: null,
+      });
+
+      const garbageBags = result.find((s) => s.name === 'Garbage Bags in Kgs.');
+      expect(garbageBags).toMatchObject({
+        gstTaxability: 'Taxable',
+        effectiveGstTaxability: 'Taxable',
+        effectiveGstRate: 18,
+        effectiveHsnCode: '3923',
+      });
+    });
+
+    it('degrades to no resolved backfill (not a thrown error) when the "GST Rate Setup" report fetch fails', async () => {
+      const stockItemsXml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<STOCKITEM><NAME>Widget A</NAME><PARENT>Finished Goods</PARENT><ALTERID>1</ALTERID></STOCKITEM>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const connectorPost = jest
+        .fn()
+        .mockResolvedValueOnce(stockItemsXml) // names+AlterID pass
+        .mockResolvedValueOnce(stockItemsXml) // real fetch
+        .mockRejectedValueOnce(new Error('Tally unreachable')); // GST Rate Setup report
+      const { service } = makeService({ connectorPost });
+
+      const result = await service.getStockItems('ABC Ltd');
+
+      expect(result).toEqual([
+        expect.objectContaining({
+          name: 'Widget A',
+          effectiveGstTaxability: null,
+          effectiveGstRate: null,
+          effectiveHsnCode: null,
+        }),
+      ]);
+    });
   });
 
   describe('getGroups', () => {
@@ -195,7 +271,117 @@ describe('MasterExtractionService', () => {
 
       const result = await service.getGroups('ABC Ltd');
 
-      expect(result).toEqual([{ name: 'Sundry Debtors', parent: 'Current Assets', alterId: null }]);
+      expect(result).toEqual([
+        {
+          name: 'Sundry Debtors',
+          parent: 'Current Assets',
+          alterId: null,
+          masterId: null,
+          hsnCode: null,
+          hsnDescription: null,
+          hsnSourceOfDetails: null,
+          hsnClassificationName: null,
+          gstRate: null,
+          gstTaxability: null,
+          itcIneligible: null,
+          gstRateDetails: [],
+          cgstRate: null,
+          sgstRate: null,
+          igstRate: null,
+          gstSourceOfDetails: null,
+          reverseChargeApplicable: null,
+          gstApplicability: null,
+          // "Current Assets" isn't itself a GROUP element in this fetch, so
+          // there's nothing to resolve it to — null, not fabricated.
+          under: null,
+          // The mocked GST Rate Setup report response (reused from the same
+          // GROUP-shaped xml above) has no GSTMASTERDISPNAME entries, so
+          // there's nothing to compute a dominant classification from.
+          companyDominantGstTaxability: null,
+          companyDominantGstRate: null,
+          companyDominantCgstRate: null,
+          companyDominantSgstRate: null,
+          companyDominantIgstRate: null,
+          currencyCode: 'INR',
+        },
+      ]);
+    });
+
+    // VERIFIED live 2026-11-11 against the real Group "Advance for
+    // Land-CP3" (MasterID 15622): Tally's own "Under" display shows
+    // "Loans & Advances (Asset)" then, directly beneath it in parens,
+    // "(Current Assets)" — this resolves that second line from the SAME
+    // fetch's other Groups (a single Group's own TDL response has no way to
+    // look up another Group's parent). Field named `under` (not
+    // "grandparent") per explicit request.
+    it('resolves `under` (this Group\'s own parent\'s parent) from the full Groups fetch, matching Tally\'s "Under" display', async () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<GROUP><NAME>Advance for Land-CP3</NAME><PARENT>Loans &amp; Advances (Asset)</PARENT><MASTERID>15622</MASTERID></GROUP>' +
+        '<GROUP><NAME>Loans &amp; Advances (Asset)</NAME><PARENT>Current Assets</PARENT></GROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const { service } = makeService({ connectorPost: jest.fn().mockResolvedValue(xml) });
+
+      const result = await service.getGroups('ABC Ltd');
+
+      const advance = result.find((g) => g.name === 'Advance for Land-CP3');
+      expect(advance?.parent).toBe('Loans & Advances (Asset)');
+      expect(advance?.under).toBe('Current Assets');
+    });
+
+    // Added 2026-11-14 after a live investigation (real Group "Advance for
+    // Land-CP3", MasterID 15622) proved Tally's own screen shows "Taxable/
+    // 18%" for a Group with no own classification, labeled "System
+    // Inferred" — not a stored field anywhere (confirmed via a full
+    // wildcard dump of the Group's every native field: TAXABILITY empty,
+    // GSTRATE 0 on every duty head). computeDominantGstClassification
+    // approximates it from the company's real GST Rate Setup report data
+    // (the same report already backing TallyStockGroup/TallyStockItem's
+    // effectiveGstRate) — this test proves it picks the most COMMON
+    // (Taxability, Rate) pair, not just the first/last one.
+    it('computes companyDominantGstTaxability/companyDominantGstRate as the MOST COMMON classification across the GST Rate Setup report, applied uniformly to every Group', async () => {
+      const groupsXml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<GROUP><NAME>Advance for Land-CP3</NAME><PARENT>Loans &amp; Advances (Asset)</PARENT></GROUP>' +
+        '<GROUP><NAME>Sundry Debtors</NAME><PARENT>Current Assets</PARENT></GROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      // 2 real items at Taxable/18%, 1 at Exempt/0% — the dominant pick
+      // must be Taxable/18%, not whichever entry happens to be first/last.
+      const gstRateSetupXml =
+        '<ENVELOPE>' +
+        '<GSTMASTERDISPNAME>Widget A</GSTMASTERDISPNAME>' +
+        '<GSTRATETAXTYPE>(Taxable)</GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE>(18 %)</GSTRATEIGSTRATE>' +
+        '<HSNSACCODE></HSNSACCODE>' +
+        '<GSTMASTERDISPNAME>Widget B</GSTMASTERDISPNAME>' +
+        '<GSTRATETAXTYPE>(Taxable)</GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE>(18 %)</GSTRATEIGSTRATE>' +
+        '<HSNSACCODE></HSNSACCODE>' +
+        '<GSTMASTERDISPNAME>Widget C</GSTMASTERDISPNAME>' +
+        '<GSTRATETAXTYPE>(Exempt)</GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE></GSTRATEIGSTRATE>' +
+        '<HSNSACCODE></HSNSACCODE>' +
+        '</ENVELOPE>';
+      const connectorPost = jest
+        .fn()
+        .mockResolvedValueOnce(groupsXml)
+        .mockResolvedValueOnce(gstRateSetupXml);
+      const { service } = makeService({ connectorPost });
+
+      const result = await service.getGroups('ABC Ltd');
+
+      // Applied uniformly — same company-wide value on every Group row,
+      // not resolved per-Group (unlike TallyStockGroup's effectiveGstRate).
+      for (const group of result) {
+        expect(group.companyDominantGstTaxability).toBe('Taxable');
+        expect(group.companyDominantGstRate).toBe(18);
+        expect(group.companyDominantCgstRate).toBe(9);
+        expect(group.companyDominantSgstRate).toBe(9);
+        expect(group.companyDominantIgstRate).toBe(18);
+      }
+      // Still correctly null on the real, per-Group field — this is a
+      // separate, clearly-labeled approximation, not a replacement.
+      expect(result.find((g) => g.name === 'Advance for Land-CP3')?.gstRate).toBeNull();
     });
   });
 
@@ -208,7 +394,7 @@ describe('MasterExtractionService', () => {
       const result = await service.getCostCentres('ABC Ltd');
 
       expect(result).toEqual([
-        { name: 'Mumbai Branch', parent: 'Primary Cost Centre', alterId: 7 },
+        { name: 'Mumbai Branch', parent: 'Primary Cost Centre', alterId: 7, masterId: null, category: null },
       ]);
     });
 
@@ -230,7 +416,220 @@ describe('MasterExtractionService', () => {
 
       const result = await service.getStockGroups('ABC Ltd');
 
-      expect(result).toEqual([{ name: 'Finished Goods', parent: 'Primary', alterId: 10 }]);
+      expect(result).toEqual([
+        {
+          name: 'Finished Goods',
+          parent: 'Primary',
+          alterId: 10,
+          masterId: null,
+          hsnCode: null,
+          hsnDescription: null,
+          hsnSourceOfDetails: null,
+          hsnClassificationName: null,
+          gstRate: null,
+          gstTaxability: null,
+          itcIneligible: null,
+          gstRateDetails: [],
+          gstSourceOfDetails: null,
+          reverseChargeApplicable: null,
+          effectiveGstTaxability: null,
+          effectiveGstRate: null,
+          effectiveHsnCode: null,
+          effectiveGstRateDetails: [],
+          effectiveCgstRate: null,
+          effectiveSgstRate: null,
+          effectiveIgstRate: null,
+          effectiveCessRate: null,
+          effectiveCessValuationType: null,
+          // "Primary" isn't itself a STOCKGROUP element in this fetch, so
+          // there's nothing to resolve it to — null, not fabricated.
+          grandparent: null,
+          currencyCode: 'INR',
+        },
+      ]);
+    });
+
+    // VERIFIED live 2026-11-12 against the real Stock Group "Buffing
+    // Pad(SG)" (MasterID 13341): Tally's own "Under" display shows "Saint
+    // Gobin" then, directly beneath it in parens, "(3M)" — same mechanism as
+    // getGroups' grandparent (see that describe block), resolved from the
+    // full Stock Groups fetch's own name->parent map.
+    it("resolves grandparent (this Stock Group's own parent's parent) from the full Stock Groups fetch, matching Tally's \"Under\" display", async () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<STOCKGROUP><NAME>Buffing Pad(SG)</NAME><PARENT>Saint Gobin</PARENT><MASTERID>13341</MASTERID></STOCKGROUP>' +
+        '<STOCKGROUP><NAME>Saint Gobin</NAME><PARENT>3M</PARENT></STOCKGROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const { service } = makeService({ connectorPost: jest.fn().mockResolvedValue(xml) });
+
+      const result = await service.getStockGroups('ABC Ltd');
+
+      const buffingPad = result.find((g) => g.name === 'Buffing Pad(SG)');
+      expect(buffingPad?.parent).toBe('Saint Gobin');
+      expect(buffingPad?.grandparent).toBe('3M');
+    });
+
+    // The "GST Rate Setup" report resolves Tally's own cascaded/inherited GST
+    // classification — see TallyStockGroup's doc comment and
+    // TallyResponseParser.mapGstRateSetupReport. A Stock Group with no own
+    // explicit classification (own gstTaxability/gstRate/hsnCode all null)
+    // must pick up the report's resolved value instead; a Stock Group that
+    // DOES have its own explicit classification keeps it and ignores the
+    // report. Synthetic XML below (the report only covers Stock Items/Stock
+    // Groups, not chart-of-accounts Groups like the real "Advance for
+    // Land-CP3" from the screenshot — this test borrows that name only to
+    // illustrate the same inherit-vs-override shape already VERIFIED live
+    // for real Stock Groups "3M"/"Garbage Bags in Kgs.").
+    it('getStockGroups backfills effectiveGst* from the "GST Rate Setup" report only for groups that have no own explicit GST classification', async () => {
+      const stockGroupsXml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<STOCKGROUP><NAME>Advance for Land-CP3</NAME><PARENT>Loans &amp; Advances (Asset)</PARENT><ALTERID>5</ALTERID></STOCKGROUP>' +
+        '<STOCKGROUP><NAME>Garbage Bags in Kgs.</NAME><PARENT>Consumables</PARENT><ALTERID>6</ALTERID>' +
+        '<GSTDETAILS.LIST><TAXABILITY>Taxable</TAXABILITY>' +
+        '<STATEWISEDETAILS.LIST><STATENAME>Any</STATENAME>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>IGST</GSTRATEDUTYHEAD><GSTRATE>18</GSTRATE></RATEDETAILS.LIST>' +
+        '</STATEWISEDETAILS.LIST></GSTDETAILS.LIST>' +
+        '<HSNDETAILS.LIST><HSNCODE>3923</HSNCODE></HSNDETAILS.LIST>' +
+        '</STOCKGROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const gstRateSetupXml =
+        '<ENVELOPE>' +
+        '<GSTMASTERDISPNAME>Advance for Land-CP3</GSTMASTERDISPNAME>' +
+        '<GSTRATETAXTYPE>(Taxable)</GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE>(18 %)</GSTRATEIGSTRATE>' +
+        '<HSNSACCODE></HSNSACCODE>' +
+        '</ENVELOPE>';
+      const connectorPost = jest.fn().mockResolvedValueOnce(stockGroupsXml).mockResolvedValueOnce(gstRateSetupXml);
+      const { service } = makeService({ connectorPost });
+
+      const result = await service.getStockGroups('ABC Ltd');
+
+      const advance = result.find((g) => g.name === 'Advance for Land-CP3');
+      expect(advance?.gstTaxability).toBeNull();
+      expect(advance).toMatchObject({
+        effectiveGstTaxability: 'Taxable',
+        effectiveGstRate: 18,
+        effectiveHsnCode: null,
+      });
+
+      const garbageBags = result.find((g) => g.name === 'Garbage Bags in Kgs.');
+      expect(garbageBags).toMatchObject({
+        gstTaxability: 'Taxable',
+        effectiveGstTaxability: 'Taxable',
+        effectiveGstRate: 18,
+        effectiveHsnCode: '3923',
+      });
+    });
+
+    // VERIFIED live 2026-11-12: the real company's "GST Rate Setup" report
+    // only covers 1330 of ~5492 real Stock Item/Group masters — "3M" (a
+    // direct child of "Primary") IS in the report (Taxable/18%, despite
+    // fully inheriting itself), but its child "Saint Gobin" and
+    // grandchild "Buffing Pad(SG)" are NOT. The single-level backfill this
+    // replaced only ever checked a Stock Group's own name, so both stayed
+    // unresolved even though Tally's own "Under" display cascades "3M"'s
+    // resolved value down to every descendant. Reproduced verbatim here
+    // (3 levels deep) — only the TOP ancestor has a report entry.
+    it("getStockGroups walks UP the parent chain to resolve effectiveGst* when no ancestor up to the report hit has its own explicit classification", async () => {
+      const stockGroupsXml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<STOCKGROUP><NAME>Buffing Pad(SG)</NAME><PARENT>Saint Gobin</PARENT><MASTERID>13341</MASTERID></STOCKGROUP>' +
+        '<STOCKGROUP><NAME>Saint Gobin</NAME><PARENT>3M</PARENT><MASTERID>13340</MASTERID></STOCKGROUP>' +
+        '<STOCKGROUP><NAME>3M</NAME><PARENT>Primary</PARENT><MASTERID>6348</MASTERID></STOCKGROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const gstRateSetupXml =
+        '<ENVELOPE>' +
+        '<GSTMASTERDISPNAME>3M</GSTMASTERDISPNAME>' +
+        '<GSTRATETAXTYPE>(Taxable)</GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE>(18 %)</GSTRATEIGSTRATE>' +
+        '<HSNSACCODE></HSNSACCODE>' +
+        '</ENVELOPE>';
+      const connectorPost = jest.fn().mockResolvedValueOnce(stockGroupsXml).mockResolvedValueOnce(gstRateSetupXml);
+      const { service } = makeService({ connectorPost });
+
+      const result = await service.getStockGroups('ABC Ltd');
+
+      const buffingPad = result.find((g) => g.name === 'Buffing Pad(SG)');
+      expect(buffingPad?.gstTaxability).toBeNull();
+      expect(buffingPad).toMatchObject({ effectiveGstTaxability: 'Taxable', effectiveGstRate: 18 });
+
+      const saintGobin = result.find((g) => g.name === 'Saint Gobin');
+      expect(saintGobin?.gstTaxability).toBeNull();
+      expect(saintGobin).toMatchObject({ effectiveGstTaxability: 'Taxable', effectiveGstRate: 18 });
+
+      const threeM = result.find((g) => g.name === '3M');
+      expect(threeM?.gstTaxability).toBeNull();
+      expect(threeM).toMatchObject({ effectiveGstTaxability: 'Taxable', effectiveGstRate: 18 });
+
+      // effectiveGstRateDetails: the "GST Rate Setup" report only ever
+      // exposes a single combined rate (GSTRATEIGSTRATE), never a real
+      // per-duty-head breakdown — see TallyStockGroup.effectiveGstRateDetails'
+      // doc comment. CGST/SGST are DERIVED from that rate via GST law's
+      // CGST+SGST=IGST equivalence (18 / 2 = 9 each); Cess is deliberately
+      // left out rather than fabricated as 0.
+      const expectedBreakdown = [
+        { dutyHead: 'CGST', rate: 9 },
+        { dutyHead: 'SGST/UTGST', rate: 9 },
+        { dutyHead: 'IGST', rate: 18 },
+      ];
+      expect(buffingPad?.effectiveGstRateDetails).toEqual(expectedBreakdown);
+      expect(saintGobin?.effectiveGstRateDetails).toEqual(expectedBreakdown);
+      expect(threeM?.effectiveGstRateDetails).toEqual(expectedBreakdown);
+
+      // Same breakdown, as the flat columns a raw Excel download actually
+      // needs (see TallyStockGroup.effectiveCgstRate's doc comment — a real
+      // download showed this exact JSON-blob-in-one-cell problem live).
+      for (const group of [buffingPad, saintGobin, threeM]) {
+        expect(group).toMatchObject({ effectiveCgstRate: 9, effectiveSgstRate: 9, effectiveIgstRate: 18 });
+      }
+    });
+
+    // Defensive: a parent-chain walk over untrusted/malformed master data
+    // must terminate even if two Stock Groups somehow point at each other
+    // (A's parent is B, B's parent is A) — the `seen` guard in
+    // resolveUpStockGroupChain stops the walk instead of looping forever.
+    it('getStockGroups does not hang on a cyclic parent chain and resolves to null instead', async () => {
+      const stockGroupsXml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<STOCKGROUP><NAME>A</NAME><PARENT>B</PARENT></STOCKGROUP>' +
+        '<STOCKGROUP><NAME>B</NAME><PARENT>A</PARENT></STOCKGROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const connectorPost = jest
+        .fn()
+        .mockResolvedValueOnce(stockGroupsXml)
+        .mockRejectedValueOnce(new Error('Tally unreachable'));
+      const { service } = makeService({ connectorPost });
+
+      const result = await service.getStockGroups('ABC Ltd');
+
+      expect(result.find((g) => g.name === 'A')).toMatchObject({
+        effectiveGstTaxability: null,
+        effectiveGstRate: null,
+        effectiveHsnCode: null,
+      });
+    });
+
+    it('getStockGroups degrades to no resolved backfill (not a thrown error) when the "GST Rate Setup" report fetch fails', async () => {
+      const stockGroupsXml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<STOCKGROUP><NAME>Advance for Land-CP3</NAME><PARENT>Loans &amp; Advances (Asset)</PARENT><ALTERID>5</ALTERID></STOCKGROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const connectorPost = jest
+        .fn()
+        .mockResolvedValueOnce(stockGroupsXml)
+        .mockRejectedValueOnce(new Error('Tally unreachable'));
+      const { service } = makeService({ connectorPost });
+
+      const result = await service.getStockGroups('ABC Ltd');
+
+      expect(result).toEqual([
+        expect.objectContaining({
+          name: 'Advance for Land-CP3',
+          effectiveGstTaxability: null,
+          effectiveGstRate: null,
+          effectiveHsnCode: null,
+        }),
+      ]);
     });
 
     it('getStockCategories resolves the company and returns the mapped stock categories', async () => {
@@ -240,7 +639,7 @@ describe('MasterExtractionService', () => {
 
       const result = await service.getStockCategories('ABC Ltd');
 
-      expect(result).toEqual([{ name: 'Electronics', parent: 'Primary', alterId: 20 }]);
+      expect(result).toEqual([{ name: 'Electronics', parent: 'Primary', alterId: 20, masterId: null }]);
     });
 
     it('getUnits resolves the company and returns the mapped units', async () => {
@@ -251,7 +650,7 @@ describe('MasterExtractionService', () => {
       const result = await service.getUnits('ABC Ltd');
 
       expect(result).toEqual([
-        { name: 'TB', originalName: 'TBRaw', isSimpleUnit: true, decimalPlaces: 0, alterId: 6291 },
+        { name: 'TB', originalName: 'TBRaw', isSimpleUnit: true, decimalPlaces: 0, alterId: 6291, masterId: null },
       ]);
     });
 
@@ -263,7 +662,7 @@ describe('MasterExtractionService', () => {
       const result = await service.getCurrencies('ABC Ltd');
 
       expect(result).toEqual([
-        { name: '$', originalName: '$', expandedSymbol: 'USD', decimalPlaces: 2, alterId: 6495 },
+        { name: '$', originalName: '$', expandedSymbol: 'USD', decimalPlaces: 2, alterId: 6495, masterId: null },
       ]);
     });
 
@@ -274,7 +673,7 @@ describe('MasterExtractionService', () => {
 
       const result = await service.getGodowns('ABC Ltd');
 
-      expect(result).toEqual([{ name: 'Main Location', parent: 'Primary', alterId: 5202 }]);
+      expect(result).toEqual([{ name: 'Main Location', parent: 'Primary', alterId: 5202, masterId: null, address: null }]);
     });
 
     it('getCostCategories resolves the company and returns the mapped cost categories', async () => {
@@ -284,7 +683,7 @@ describe('MasterExtractionService', () => {
 
       const result = await service.getCostCategories('ABC Ltd');
 
-      expect(result).toEqual([{ name: 'Primary Cost Category', alterId: 5201 }]);
+      expect(result).toEqual([{ name: 'Primary Cost Category', alterId: 5201, masterId: null }]);
     });
 
     it('getVoucherTypes resolves the company and returns the mapped voucher types', async () => {
@@ -294,7 +693,9 @@ describe('MasterExtractionService', () => {
 
       const result = await service.getVoucherTypes('ABC Ltd');
 
-      expect(result).toEqual([{ name: 'Sales', parent: 'Sales', alterId: 100 }]);
+      expect(result).toEqual([
+        { name: 'Sales', parent: 'Sales', alterId: 100, masterId: null, numberingMethod: null, isDeemedPositive: null },
+      ]);
     });
 
     it('falls back to the configured default company when none is supplied (spot-check on one of the seven)', async () => {

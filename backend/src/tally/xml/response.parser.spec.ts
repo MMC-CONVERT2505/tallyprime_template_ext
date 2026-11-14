@@ -62,6 +62,33 @@ describe('TallyResponseParser', () => {
   });
 
   describe('mapLedgers', () => {
+    // Regression coverage for a real bug: VERIFIED live 2026-11-10 — a real
+    // 8,195-ledger LEDGERS fetch against AJP IMPEX PRIVATE LIMITED (From
+    // 25 ) started throwing "Entity expansion limit exceeded: 1001 > 1000"
+    // the moment htmlEntities:true (added this same pass, see this parser's
+    // config doc comment) started counting every `&#4;`/`&#13;`/`&#10;`
+    // across the whole response toward fast-xml-parser's shared, 1,000-
+    // expansion anti-DoS counter — a limit sane for arbitrary untrusted
+    // internet XML, not a real company's Ledgers collection. 1,100 ledgers
+    // here (each with one `&#4;`-prefixed PARENT) comfortably exceeds the
+    // OLD default limit while staying cheap to construct/run, proving the
+    // raised processEntities.maxTotalExpansions actually takes effect
+    // rather than just being present in the options object.
+    it('parses a collection whose entity count exceeds fast-xml-parser\'s default 1,000-expansion anti-DoS limit, now that it\'s been raised', () => {
+      const COUNT = 1100;
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        Array.from(
+          { length: COUNT },
+          (_, i) => `<LEDGER><NAME>Ledger ${i}</NAME><PARENT>&#4; Primary</PARENT></LEDGER>`,
+        ).join('') +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const ledgers = parser.mapLedgers(xml);
+      expect(ledgers).toHaveLength(COUNT);
+      expect(ledgers[0].parent).toBe('Primary');
+      expect(ledgers[COUNT - 1].parent).toBe('Primary');
+    });
+
     it('parses description, balances and AlterID, tolerating omitted tags', () => {
       const xml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
@@ -87,11 +114,49 @@ describe('TallyResponseParser', () => {
         bankAccountNumber: null,
         ifscCode: null,
         accountHolderName: null,
+        branchName: null,
+        swiftCode: null,
+        bsrCode: null,
+        clientCode: null,
         website: null,
         creditLimit: null,
         contactPersonName: null,
         mailingName: null,
         creditPeriod: null,
+        masterId: null,
+        alias: null,
+        itemType: null,
+        typeOfSupply: null,
+        gstApplicability: null,
+        hsnCode: null,
+        hsnDescription: null,
+        gstRate: null,
+        gstTaxability: null,
+        itcIneligible: null,
+        gstRateDetails: [],
+        cgstRate: null,
+        sgstRate: null,
+        igstRate: null,
+        hsnSourceOfDetails: null,
+        gstSourceOfDetails: null,
+        hsnClassificationName: null,
+        reverseChargeApplicable: null,
+        isTdsApplicable: null,
+        tdsDeducteeType: null,
+        tdsSpecialRate: null,
+        deductTdsInSameVoucher: false,
+        isTcsApplicable: null,
+        applyCostCentres: null,
+        fax: null,
+        emailCc: null,
+        notes: null,
+        transactionType: null,
+        msmeEnterpriseType: null,
+        msmeUdyamRegistrationNumber: null,
+        msmeActivityType: null,
+        defaultWhatsAppContactLabel: null,
+        additionalAddresses: [],
+        currencyCode: 'INR',
       };
       expect(ledgers[0]).toEqual({
         name: 'Cash',
@@ -292,19 +357,440 @@ describe('TallyResponseParser', () => {
         { name: 'Cash', reservedName: null },
       ]);
     });
+
+    // masterId/alias/branchName/swiftCode/bsrCode/HSN/GST fields added
+    // 2026-11-04 — real, non-synthetic data: VERIFIED live against AJP IMPEX
+    // PRIVATE LIMITED (From 25 )'s actual bank ledger "AU SF BANK
+    // A/C-2502263464485927" (MasterID 38264, alias "5927", Branch "Golf
+    // Course Road", IFS Code "AUBL0002634", SWIFT Code "AUBLINBBXXX", A/c
+    // Holder's Name "AJP IMPEX PVT LTD", BSR Code "002634") — tested with an
+    // EMPTY PAYMENTDETAILS.LIST, matching the real response exactly, to
+    // prove ifscCode/accountHolderName correctly fall back to the flat
+    // IFSCODE/BANKACCHOLDERNAME fields rather than staying null.
+    it('parses a real bank ledger: masterId, alias (from LANGUAGENAME.LIST, not a flat ALIAS field), and bank-configuration fields with PAYMENTDETAILS.LIST empty', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER NAME="AU SF BANK A/C-2502263464485927" RESERVEDNAME="">' +
+        '<BRANCHNAME>Golf Course Road</BRANCHNAME>' +
+        '<IFSCODE>AUBL0002634</IFSCODE>' +
+        '<BANKACCHOLDERNAME>AJP IMPEX PVT LTD</BANKACCHOLDERNAME>' +
+        '<SWIFTCODE>AUBLINBBXXX</SWIFTCODE>' +
+        '<BANKBSRCODE>002634</BANKBSRCODE>' +
+        '<MASTERID>38264</MASTERID>' +
+        '<PAYMENTDETAILS.LIST>     </PAYMENTDETAILS.LIST>' +
+        // Real response shape: a self-closing, empty <CLIENTCODE/> tag —
+        // CLIENTCODE is a genuine field on this live ledger, just unset
+        // (confirmed via a direct wildcard NATIVEMETHOD=* dump, and via a
+        // company-wide scan that found it unset on all 8,195 real ledgers).
+        '<CLIENTCODE/>' +
+        '<LANGUAGENAME.LIST><NAME.LIST><NAME>AU SF BANK A/C-2502263464485927</NAME><NAME>5927</NAME></NAME.LIST></LANGUAGENAME.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.masterId).toBe(38264);
+      expect(ledger.alias).toBe('5927');
+      expect(ledger.branchName).toBe('Golf Course Road');
+      expect(ledger.swiftCode).toBe('AUBLINBBXXX');
+      expect(ledger.bsrCode).toBe('002634');
+      // Fell back to the flat fields, NOT left null, despite PAYMENTDETAILS.LIST being empty.
+      expect(ledger.ifscCode).toBe('AUBL0002634');
+      expect(ledger.accountHolderName).toBe('AJP IMPEX PVT LTD');
+      // Real field, genuinely unset on this live ledger — see the <CLIENTCODE/> comment above.
+      expect(ledger.clientCode).toBeNull();
+    });
+
+    it('reads a populated CLIENTCODE when Tally has one (no live ledger has one yet, but the field is real)', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER NAME="Some Bank A/c" RESERVEDNAME="">' +
+        '<CLIENTCODE>CL-00123</CLIENTCODE>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.clientCode).toBe('CL-00123');
+    });
+
+    it('returns null alias for a ledger with only one LANGUAGENAME.LIST entry (no alias set)', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER NAME="20101 10 AMP 1 WAY SWITCH -FIANA" RESERVEDNAME="">' +
+        '<LANGUAGENAME.LIST><NAME.LIST><NAME>20101 10 AMP 1 WAY SWITCH -FIANA</NAME></NAME.LIST></LANGUAGENAME.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.alias).toBeNull();
+    });
+
+    // VERIFIED live against the same real switch ledger — a Ledger can carry
+    // its OWN HSN/GST classification exactly like a Stock Item, for a
+    // company that posts GST-rated income/expense directly through a ledger
+    // rather than a Stock Item. CGST 14 + SGST/UTGST 14 + IGST 28 matches
+    // Tally's own UI exactly ("GST Rate: 28%").
+    it('parses a real ledger carrying its own HSN/GST classification like a Stock Item', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER NAME="20101 10 AMP 1 WAY SWITCH -FIANA" RESERVEDNAME="">' +
+        '<GSTTYPEOFSUPPLY>Services</GSTTYPEOFSUPPLY>' +
+        '<GSTDETAILS.LIST><TAXABILITY>Taxable</TAXABILITY>' +
+        '<STATEWISEDETAILS.LIST><STATENAME>Any</STATENAME>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>CGST</GSTRATEDUTYHEAD><GSTRATE>14</GSTRATE></RATEDETAILS.LIST>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>SGST/UTGST</GSTRATEDUTYHEAD><GSTRATE>14</GSTRATE></RATEDETAILS.LIST>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>IGST</GSTRATEDUTYHEAD><GSTRATE>28</GSTRATE></RATEDETAILS.LIST>' +
+        '</STATEWISEDETAILS.LIST></GSTDETAILS.LIST>' +
+        '<HSNDETAILS.LIST><HSNCODE>8536</HSNCODE><HSN>SOCKET</HSN></HSNDETAILS.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.hsnCode).toBe('8536');
+      expect(ledger.hsnDescription).toBe('SOCKET');
+      expect(ledger.gstTaxability).toBe('Taxable');
+      expect(ledger.gstRate).toBe(28);
+      expect(ledger.itemType).toBe('service');
+      expect(ledger.gstRateDetails).toEqual([
+        { dutyHead: 'CGST', rate: 14, valuationType: null },
+        { dutyHead: 'SGST/UTGST', rate: 14, valuationType: null },
+        { dutyHead: 'IGST', rate: 28, valuationType: null },
+      ]);
+    });
+
+    // TDS/TCS/MSME/contact fields below added 2026-11-11 for Customer.xlsx/
+    // Vendor.xlsx — VERIFIED live against real Sundry Debtor/Creditor
+    // ledgers on AJP IMPEX PRIVATE LIMITED (From 25 ), see
+    // EnvelopeBuilder.buildLedgersRequest's doc comment for the full
+    // evidence. Each example below reproduces the exact real shape found.
+    it('parses ISTDSAPPLICABLE/TDSDEDUCTEETYPE/TDSDEDUCTEESPECIALRATE (real ledger "BEST TRANS LOGISTICS", MasterID 44664)', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>BEST TRANS LOGISTICS</NAME>' +
+        '<ISTDSAPPLICABLE>Yes</ISTDSAPPLICABLE>' +
+        '<TDSDEDUCTEETYPE>Individual/HUF - Resident</TDSDEDUCTEETYPE>' +
+        '<TDSDEDUCTEESPECIALRATE>0</TDSDEDUCTEESPECIALRATE>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.isTdsApplicable).toBe(true);
+      expect(ledger.tdsDeducteeType).toBe('Individual/HUF - Resident');
+      expect(ledger.tdsSpecialRate).toBe(0);
+    });
+
+    // A real bug found live: an empty `<DEDUCTINSAMEVCHRULES.LIST>   </...>`
+    // tag (no rule configured) parses to a whitespace STRING, not an empty
+    // array — a naive toArray(...).length > 0 check was true for every
+    // single one of 8,195 real ledgers, including ones with no rule at all.
+    it('reports deductTdsInSameVoucher true only when the list genuinely has a rule entry, not for an empty-but-present tag', () => {
+      const withRule =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>Has Rule</NAME>' +
+        '<DEDUCTINSAMEVCHRULES.LIST><NATUREOFPAYMENT>&#4; All Items</NATUREOFPAYMENT></DEDUCTINSAMEVCHRULES.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const withoutRule =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>No Rule</NAME>' +
+        '<DEDUCTINSAMEVCHRULES.LIST>   </DEDUCTINSAMEVCHRULES.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      expect(parser.mapLedgers(withRule)[0].deductTdsInSameVoucher).toBe(true);
+      expect(parser.mapLedgers(withoutRule)[0].deductTdsInSameVoucher).toBe(false);
+    });
+
+    it('parses ISTCSAPPLICABLE (real ledger "Daalchini Technologies Private Limited(NEW)", MasterID 3288)', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>Daalchini Technologies Private Limited(NEW)</NAME>' +
+        '<ISTCSAPPLICABLE>Yes</ISTCSAPPLICABLE>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.isTcsApplicable).toBe(true);
+    });
+
+    it('parses ISCOSTCENTRESON/LEDGERFAX/EMAILCC/NARRATION (real ledgers, MasterIDs 16050/2571/2881/15623)', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>1000 Ltr Plasto Tank 4 Layer</NAME><ISCOSTCENTRESON>Yes</ISCOSTCENTRESON></LEDGER>' +
+        '<LEDGER><NAME>3M ELECTRO &amp; COMMUNICATION INDIA -TAMIL NADU</NAME><LEDGERFAX>91-413-2279403</LEDGERFAX></LEDGER>' +
+        '<LEDGER><NAME>Awfis Space Solutions Pvt. Ltd. (Cp)</NAME><EMAILCC>ashutosh.Sharma@awfis.com</EMAILCC></LEDGER>' +
+        '<LEDGER><NAME>Land-Plot CP3</NAME><NARRATION>New Property-Plot CP-3</NARRATION></LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [tank, electro, awfis, land] = parser.mapLedgers(xml);
+      expect(tank.applyCostCentres).toBe(true);
+      expect(electro.fax).toBe('91-413-2279403');
+      expect(awfis.emailCc).toBe('ashutosh.Sharma@awfis.com');
+      expect(land.notes).toBe('New Property-Plot CP-3');
+    });
+
+    it('picks the latest MSMEREGISTRATIONDETAILS.LIST entry that has an enterprise type (real ledger "AJP IMPEX PRIVATE LIMITED-Bhiwadi", MasterID 39271)', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>AJP IMPEX PRIVATE LIMITED-Bhiwadi</NAME>' +
+        '<MSMEREGISTRATIONDETAILS.LIST>' +
+        '<FROMDATE>20250401</FROMDATE>' +
+        '<ENTERPRISETYPE>Micro</ENTERPRISETYPE>' +
+        '<UDYAMREGNUMBER>UDYAM-HR-05-0023635</UDYAMREGNUMBER>' +
+        '<MSMEACTIVITYTYPE>Manufacturing</MSMEACTIVITYTYPE>' +
+        '</MSMEREGISTRATIONDETAILS.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.msmeEnterpriseType).toBe('Micro');
+      expect(ledger.msmeUdyamRegistrationNumber).toBe('UDYAM-HR-05-0023635');
+      expect(ledger.msmeActivityType).toBe('Manufacturing');
+    });
+
+    // CONTACTDETAILS.LIST is NOT a second phone number — it marks WHICH of
+    // this ledger's other contact fields is flagged as the default WhatsApp
+    // contact (real ledger "1000 Ltr Plasto Tank 4 Layer", MasterID 16050).
+    it('reads the default WhatsApp contact LABEL from CONTACTDETAILS.LIST, not a phone number', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>1000 Ltr Plasto Tank 4 Layer</NAME>' +
+        '<CONTACTDETAILS.LIST>' +
+        '<NAME>Primary Mobile No.</NAME><PHONENUMBER/><COUNTRYISDCODE>+91</COUNTRYISDCODE>' +
+        '<ISDEFAULTWHATSAPPNUM>Yes</ISDEFAULTWHATSAPPNUM>' +
+        '</CONTACTDETAILS.LIST>' +
+        '</LEDGER>' +
+        '<LEDGER><NAME>No WhatsApp Default</NAME>' +
+        '<CONTACTDETAILS.LIST>   </CONTACTDETAILS.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [withDefault, withoutDefault] = parser.mapLedgers(xml);
+      expect(withDefault.defaultWhatsAppContactLabel).toBe('Primary Mobile No.');
+      expect(withoutDefault.defaultWhatsAppContactLabel).toBeNull();
+    });
+
+    it('reads DEFAULTTRANSACTIONTYPE from the same PAYMENTDETAILS.LIST entry as bankName/ifscCode (real ledger "3C SALES & SERVICE PRIVATE LIMITED", MasterID 2566)', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>3C SALES &amp; SERVICE PRIVATE LIMITED</NAME>' +
+        '<PAYMENTDETAILS.LIST>' +
+        '<IFSCODE>ICIC0001146</IFSCODE><BANKNAME>ICICI Bank (India)</BANKNAME>' +
+        '<ACCOUNTNUMBER>114605001857</ACCOUNTNUMBER><TRANSACTIONNAME>Primary</TRANSACTIONNAME>' +
+        '<DEFAULTTRANSACTIONTYPE>Inter Bank Transfer</DEFAULTTRANSACTIONTYPE>' +
+        '</PAYMENTDETAILS.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.transactionType).toBe('Inter Bank Transfer');
+    });
+
+    // A real bug found live, same root cause as deductTdsInSameVoucher's:
+    // an empty-but-present `<LEDMULTIADDRESSLIST.LIST>   </...>` tag parses
+    // to a whitespace string, not `[]` — a naive toArray(...).map(...) gave
+    // every ledger with NO additional addresses one bogus
+    // `{addressName: null, address: null}` entry instead of an empty array.
+    it('reads real multi-entry LEDMULTIADDRESSLIST.LIST (branch addresses), and returns [] (not a bogus entry) when the tag is empty', () => {
+      const withBranches =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>Has Branches</NAME>' +
+        '<LEDMULTIADDRESSLIST.LIST>' +
+        '<ADDRESSNAME>BRANCH OFFICE:-</ADDRESSNAME>' +
+        '<ADDRESS.LIST><ADDRESS>Garhi Road, Village Basai</ADDRESS><ADDRESS>Gurgaon</ADDRESS></ADDRESS.LIST>' +
+        '</LEDMULTIADDRESSLIST.LIST>' +
+        '<LEDMULTIADDRESSLIST.LIST>' +
+        '<ADDRESSNAME>U.P Bo</ADDRESSNAME>' +
+        '<ADDRESS.LIST><ADDRESS>Vijay Roadways Compound</ADDRESS></ADDRESS.LIST>' +
+        '</LEDMULTIADDRESSLIST.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const noBranches =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>No Branches</NAME>' +
+        '<LEDMULTIADDRESSLIST.LIST>   </LEDMULTIADDRESSLIST.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [withLedger] = parser.mapLedgers(withBranches);
+      expect(withLedger.additionalAddresses).toEqual([
+        { addressName: 'BRANCH OFFICE:-', address: 'Garhi Road, Village Basai\nGurgaon' },
+        { addressName: 'U.P Bo', address: 'Vijay Roadways Compound' },
+      ]);
+      const [withoutLedger] = parser.mapLedgers(noBranches);
+      expect(withoutLedger.additionalAddresses).toEqual([]);
+    });
   });
 
   describe('mapGroups', () => {
-    it('parses name/parent/alterId, tolerating an omitted parent (top-level group)', () => {
+    // Regression coverage for a real bug: VERIFIED live 2026-11-10 against
+    // AJP IMPEX PRIVATE LIMITED (From 25 )'s real "Miscellaneous Expenses"
+    // Group — its PARENT field (on ledgers under it) genuinely carries a
+    // trailing CRLF that Tally's own XML export emits as `&#13;&#10;`. The
+    // shared XMLParser previously left this as literal undecoded text
+    // ("Miscellaneous Expenses&#13;&#10;") because fast-xml-parser gates
+    // numeric character references behind a SEPARATE `htmlEntities` option
+    // that defaults to false — fixed by enabling it (see response.parser.ts's
+    // parser config doc comment). Covered here via a Group's own NAME field
+    // (same tag type, same parser, easier to construct than reproducing the
+    // exact ledger that triggered this) — a real decoded-CRLF name must
+    // still come out clean after readText's `.trim()`, not as garbage text.
+    it('decodes a real trailing CRLF entity in a NAME field into whitespace that then gets trimmed clean, instead of leaving literal "&#13;&#10;" text', () => {
       const xml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
-        '<GROUP><NAME>Employee</NAME><PARENT>Current Liabilities</PARENT><ALTERID>12</ALTERID></GROUP>' +
+        '<GROUP><NAME>Miscellaneous Expenses&#13;&#10;</NAME><PARENT>Indirect Expenses</PARENT></GROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [group] = parser.mapGroups(xml);
+      expect(group.name).toBe('Miscellaneous Expenses');
+    });
+
+    it('parses name/parent/alterId/masterId, tolerating an omitted parent (top-level group) and no GST classification', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<GROUP><NAME>Employee</NAME><PARENT>Current Liabilities</PARENT><ALTERID>12</ALTERID><MASTERID>15622</MASTERID></GROUP>' +
         '<GROUP><NAME>Current Liabilities</NAME></GROUP>' + // top-level: no parent
         '</COLLECTION></DATA></BODY></ENVELOPE>';
       const groups = parser.mapGroups(xml);
       expect(groups).toEqual([
-        { name: 'Employee', parent: 'Current Liabilities', alterId: 12 },
-        { name: 'Current Liabilities', parent: null, alterId: null },
+        {
+          name: 'Employee',
+          parent: 'Current Liabilities',
+          alterId: 12,
+          masterId: 15622,
+          hsnCode: null,
+          hsnDescription: null,
+          hsnSourceOfDetails: null,
+          hsnClassificationName: null,
+          gstRate: null,
+          gstTaxability: null,
+          itcIneligible: null,
+          gstRateDetails: [],
+          cgstRate: null,
+          sgstRate: null,
+          igstRate: null,
+          gstSourceOfDetails: null,
+          reverseChargeApplicable: null,
+          gstApplicability: null,
+          currencyCode: 'INR',
+        },
+        {
+          name: 'Current Liabilities',
+          parent: null,
+          alterId: null,
+          masterId: null,
+          hsnCode: null,
+          hsnDescription: null,
+          hsnSourceOfDetails: null,
+          hsnClassificationName: null,
+          gstRate: null,
+          gstTaxability: null,
+          itcIneligible: null,
+          gstRateDetails: [],
+          cgstRate: null,
+          sgstRate: null,
+          igstRate: null,
+          gstSourceOfDetails: null,
+          reverseChargeApplicable: null,
+          gstApplicability: null,
+          currencyCode: 'INR',
+        },
+      ]);
+    });
+
+    // Regression coverage for a Group that explicitly carries its OWN GST
+    // classification (not inherited from Company — see TallyGroup's doc
+    // comment on why an inherited group correctly parses to all-null
+    // instead). A SYNTHETIC example, not a real observed Group — VERIFIED
+    // live 2026-11-04 against a real company that every one of its 382 real
+    // Groups inherits from Company instead (no Group there actually has this
+    // shape); this test exists to cover the code path for a company whose
+    // Groups DO override, mirroring the exact GSTDETAILS.LIST shape already
+    // verified live for mapStockItems/mapStockGroups — same reader, same
+    // nested structure, including the full per-duty-head breakdown.
+    it('parses a Group that carries its own explicit GST Rate & Related Details', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<GROUP><NAME>Sales - GST 18%</NAME><PARENT>Sales Accounts</PARENT>' +
+        '<ALTERID>901</ALTERID><MASTERID>15622</MASTERID>' +
+        '<GSTDETAILS.LIST><TAXABILITY>Taxable</TAXABILITY>' +
+        '<STATEWISEDETAILS.LIST><STATENAME>Any</STATENAME>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>CGST</GSTRATEDUTYHEAD><GSTRATE>9</GSTRATE></RATEDETAILS.LIST>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>SGST/UTGST</GSTRATEDUTYHEAD><GSTRATE>9</GSTRATE></RATEDETAILS.LIST>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>IGST</GSTRATEDUTYHEAD><GSTRATE>18</GSTRATE></RATEDETAILS.LIST>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>Cess</GSTRATEDUTYHEAD></RATEDETAILS.LIST>' +
+        '</STATEWISEDETAILS.LIST></GSTDETAILS.LIST>' +
+        '</GROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const groups = parser.mapGroups(xml);
+      expect(groups).toEqual([
+        {
+          name: 'Sales - GST 18%',
+          parent: 'Sales Accounts',
+          alterId: 901,
+          masterId: 15622,
+          hsnCode: null,
+          hsnDescription: null,
+          hsnSourceOfDetails: null,
+          hsnClassificationName: null,
+          gstRate: 18,
+          gstTaxability: 'Taxable',
+          itcIneligible: null,
+          gstRateDetails: [
+            { dutyHead: 'CGST', rate: 9, valuationType: null },
+            { dutyHead: 'SGST/UTGST', rate: 9, valuationType: null },
+            { dutyHead: 'IGST', rate: 18, valuationType: null },
+            { dutyHead: 'Cess', rate: null, valuationType: null },
+          ],
+          cgstRate: 9,
+          sgstRate: 9,
+          igstRate: 18,
+          gstSourceOfDetails: null,
+          reverseChargeApplicable: null,
+          gstApplicability: null,
+          currencyCode: 'INR',
+        },
+      ]);
+    });
+
+    // gstSourceOfDetails/hsnSourceOfDetails are the "is this inheriting"
+    // LABEL itself, read independently of TAXABILITY/HSNCODE — reproduced
+    // verbatim against the real Group "Advance for Land-CP3" (MasterID
+    // 15622): its one GSTDETAILS.LIST entry has SRCOFGSTDETAILS "As per
+    // Company/Group" but genuinely no TAXABILITY tag.
+    //
+    // itcIneligible is DELIBERATELY null here, even though this same entry
+    // carries a literal GSTINELIGIBLEITC="Yes" — a 2026-11-10 fix briefly
+    // read this independently of TAXABILITY too (same reasoning as the
+    // source-of-details fields), on the assumption it was a real captured
+    // decision. Reverted 2026-11-14: a live wildcard dump + a full-company
+    // scan (125 real Stock Groups on AJP IMPEX PRIVATE LIMITED) proved
+    // GSTINELIGIBLEITC="Yes" on an inheriting entry is a Tally-internal
+    // inheritance artifact, not a real per-record flag — every one of the
+    // 122 inheriting Stock Groups showed "Yes" while the 3 with their own
+    // explicit classification showed a genuinely BLANK tag, the opposite of
+    // what a real "is this blocked from ITC" decision would look like. See
+    // readLatestGstDetails' own doc comment for the full evidence.
+    it('reads gstSourceOfDetails/hsnSourceOfDetails from an INHERITING entry, but NOT itcIneligible (a Tally inheritance artifact, not real data)', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<GROUP><NAME>Advance for Land-CP3</NAME><PARENT>Loans &amp; Advances (Asset)</PARENT><MASTERID>15622</MASTERID>' +
+        '<HSNDETAILS.LIST><SRCOFHSNDETAILS>As per Company/Group</SRCOFHSNDETAILS></HSNDETAILS.LIST>' +
+        '<GSTDETAILS.LIST><SRCOFGSTDETAILS>As per Company/Group</SRCOFGSTDETAILS>' +
+        '<GSTINELIGIBLEITC>Yes</GSTINELIGIBLEITC>' +
+        '<STATEWISEDETAILS.LIST><STATENAME>Any</STATENAME>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>CGST</GSTRATEDUTYHEAD></RATEDETAILS.LIST>' +
+        '</STATEWISEDETAILS.LIST></GSTDETAILS.LIST>' +
+        '</GROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      expect(parser.mapGroups(xml)).toEqual([
+        {
+          name: 'Advance for Land-CP3',
+          parent: 'Loans & Advances (Asset)',
+          alterId: null,
+          masterId: 15622,
+          hsnCode: null,
+          hsnDescription: null,
+          hsnSourceOfDetails: 'As per Company/Group',
+          hsnClassificationName: null,
+          gstRate: null,
+          gstTaxability: null,
+          itcIneligible: null,
+          gstRateDetails: [],
+          cgstRate: null,
+          sgstRate: null,
+          igstRate: null,
+          gstSourceOfDetails: 'As per Company/Group',
+          reverseChargeApplicable: null,
+          gstApplicability: null,
+          currencyCode: 'INR',
+        },
       ]);
     });
   });
@@ -316,75 +802,285 @@ describe('TallyResponseParser', () => {
         '<STOCKGROUP><NAME>Finished Goods</NAME><PARENT>Primary</PARENT><ALTERID>10</ALTERID></STOCKGROUP>' +
         '</COLLECTION></DATA></BODY></ENVELOPE>';
       expect(parser.mapStockGroups(populated)).toEqual([
-        { name: 'Finished Goods', parent: 'Primary', alterId: 10 },
+        {
+          name: 'Finished Goods',
+          parent: 'Primary',
+          alterId: 10,
+          masterId: null,
+          hsnCode: null,
+          hsnDescription: null,
+          hsnSourceOfDetails: null,
+          hsnClassificationName: null,
+          gstRate: null,
+          gstTaxability: null,
+          itcIneligible: null,
+          gstRateDetails: [],
+          gstSourceOfDetails: null,
+          reverseChargeApplicable: null,
+          effectiveGstTaxability: null,
+          effectiveGstRate: null,
+          effectiveHsnCode: null,
+          effectiveGstRateDetails: [],
+          effectiveCgstRate: null,
+          effectiveSgstRate: null,
+          effectiveIgstRate: null,
+          currencyCode: 'INR',
+        },
       ]);
 
       const empty = '<ENVELOPE><BODY><DATA><COLLECTION>   </COLLECTION></DATA></BODY></ENVELOPE>';
       expect(parser.mapStockGroups(empty)).toEqual([]);
     });
 
-    it('mapStockCategories parses name/parent/alterId', () => {
+    // masterId/hsnCode/GST fields added 2026-11-04 — real, non-synthetic
+    // data: VERIFIED live against AJP IMPEX PRIVATE LIMITED (From 25 )'s
+    // actual Stock Group "Garbage Bags in Kgs." (MasterID 6364, HSN "3923",
+    // Taxable, CGST 9 + SGST/UTGST 9 + IGST 18, Cess "Not Applicable" with no
+    // rate tag at all) — see TallyStockGroup's doc comment.
+    it('mapStockGroups parses a real, explicitly GST-classified Stock Group (masterId/hsnCode/gstRate/gstTaxability/gstRateDetails)', () => {
       const xml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
-        '<STOCKCATEGORY><NAME>Electronics</NAME><PARENT>Primary</PARENT><ALTERID>20</ALTERID></STOCKCATEGORY>' +
+        '<STOCKGROUP><NAME>Garbage Bags in Kgs.</NAME><PARENT>Consumables</PARENT>' +
+        '<ALTERID>315664</ALTERID><MASTERID>6364</MASTERID>' +
+        '<GSTDETAILS.LIST><TAXABILITY>Taxable</TAXABILITY>' +
+        '<STATEWISEDETAILS.LIST><STATENAME>Any</STATENAME>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>CGST</GSTRATEDUTYHEAD><GSTRATE>9</GSTRATE></RATEDETAILS.LIST>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>SGST/UTGST</GSTRATEDUTYHEAD><GSTRATE>9</GSTRATE></RATEDETAILS.LIST>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>IGST</GSTRATEDUTYHEAD><GSTRATE>18</GSTRATE></RATEDETAILS.LIST>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>Cess</GSTRATEDUTYHEAD></RATEDETAILS.LIST>' +
+        '</STATEWISEDETAILS.LIST></GSTDETAILS.LIST>' +
+        '<HSNDETAILS.LIST><HSNCODE>3923</HSNCODE></HSNDETAILS.LIST>' +
+        '</STOCKGROUP>' +
         '</COLLECTION></DATA></BODY></ENVELOPE>';
-      expect(parser.mapStockCategories(xml)).toEqual([
-        { name: 'Electronics', parent: 'Primary', alterId: 20 },
+      expect(parser.mapStockGroups(xml)).toEqual([
+        {
+          name: 'Garbage Bags in Kgs.',
+          parent: 'Consumables',
+          alterId: 315664,
+          masterId: 6364,
+          hsnCode: '3923',
+          hsnDescription: null,
+          hsnSourceOfDetails: null,
+          hsnClassificationName: null,
+          gstRate: 18,
+          gstTaxability: 'Taxable',
+          itcIneligible: null,
+          gstRateDetails: [
+            { dutyHead: 'CGST', rate: 9, valuationType: null },
+            { dutyHead: 'SGST/UTGST', rate: 9, valuationType: null },
+            { dutyHead: 'IGST', rate: 18, valuationType: null },
+            { dutyHead: 'Cess', rate: null, valuationType: null },
+          ],
+          gstSourceOfDetails: null,
+          reverseChargeApplicable: null,
+          effectiveGstTaxability: 'Taxable',
+          effectiveGstRate: 18,
+          effectiveHsnCode: '3923',
+          effectiveGstRateDetails: [
+            { dutyHead: 'CGST', rate: 9, valuationType: null },
+            { dutyHead: 'SGST/UTGST', rate: 9, valuationType: null },
+            { dutyHead: 'IGST', rate: 18, valuationType: null },
+            { dutyHead: 'Cess', rate: null, valuationType: null },
+          ],
+          effectiveCgstRate: 9,
+          effectiveSgstRate: 9,
+          effectiveIgstRate: 18,
+          currencyCode: 'INR',
+        },
       ]);
     });
 
-    it('mapUnits parses name/originalName/isSimpleUnit/decimalPlaces/alterId — VERIFIED live: NAME can differ from ORIGINALNAME (e.g. "TB"/"TBRaw")', () => {
+    // masterId added 2026-11-05, VERIFIED live (e.g. 551 for a real "15gm"
+    // Stock Category) — part of a systematic audit that found MasterID
+    // missing from every one of these remaining master types.
+    it('mapStockCategories parses name/parent/alterId/masterId', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<STOCKCATEGORY><NAME>Electronics</NAME><PARENT>Primary</PARENT><ALTERID>20</ALTERID><MASTERID>551</MASTERID></STOCKCATEGORY>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      expect(parser.mapStockCategories(xml)).toEqual([
+        { name: 'Electronics', parent: 'Primary', alterId: 20, masterId: 551 },
+      ]);
+    });
+
+    it('mapUnits parses name/originalName/isSimpleUnit/decimalPlaces/alterId/masterId — VERIFIED live: NAME can differ from ORIGINALNAME (e.g. "TB"/"TBRaw")', () => {
       const xml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
         '<UNIT><NAME>TB</NAME><ORIGINALNAME>TBRaw</ORIGINALNAME><ISSIMPLEUNIT>Yes</ISSIMPLEUNIT>' +
-        '<DECIMALPLACES>0</DECIMALPLACES><ALTERID>6291</ALTERID></UNIT>' +
+        '<DECIMALPLACES>0</DECIMALPLACES><ALTERID>6291</ALTERID><MASTERID>304</MASTERID></UNIT>' +
         '</COLLECTION></DATA></BODY></ENVELOPE>';
       expect(parser.mapUnits(xml)).toEqual([
-        { name: 'TB', originalName: 'TBRaw', isSimpleUnit: true, decimalPlaces: 0, alterId: 6291 },
+        { name: 'TB', originalName: 'TBRaw', isSimpleUnit: true, decimalPlaces: 0, alterId: 6291, masterId: 304 },
       ]);
     });
 
-    it('mapCurrencies parses name/originalName/expandedSymbol/decimalPlaces/alterId — VERIFIED live: this company has 3 real currencies (INR/USD/UAE Dirham)', () => {
+    it('mapCurrencies parses name/originalName/expandedSymbol/decimalPlaces/alterId/masterId — VERIFIED live: this company has 3 real currencies (INR/USD/UAE Dirham)', () => {
       const xml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
         '<CURRENCY><NAME>$</NAME><ORIGINALNAME>$</ORIGINALNAME><EXPANDEDSYMBOL>USD</EXPANDEDSYMBOL>' +
-        '<DECIMALPLACES>2</DECIMALPLACES><ALTERID>6495</ALTERID></CURRENCY>' +
+        '<DECIMALPLACES>2</DECIMALPLACES><ALTERID>6495</ALTERID><MASTERID>29</MASTERID></CURRENCY>' +
         '</COLLECTION></DATA></BODY></ENVELOPE>';
       expect(parser.mapCurrencies(xml)).toEqual([
-        { name: '$', originalName: '$', expandedSymbol: 'USD', decimalPlaces: 2, alterId: 6495 },
+        { name: '$', originalName: '$', expandedSymbol: 'USD', decimalPlaces: 2, alterId: 6495, masterId: 29 },
       ]);
     });
 
-    it('mapGodowns parses name/parent/alterId — VERIFIED live: this company has exactly 1, the Tally-created default "Main Location"', () => {
+    it('mapGodowns parses name/parent/alterId/masterId, with no address when none is set — VERIFIED live: this company\'s default "Main Location" has none', () => {
       const xml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
-        '<GODOWN><NAME>Main Location</NAME><PARENT>Primary</PARENT><ALTERID>5202</ALTERID></GODOWN>' +
+        '<GODOWN><NAME>Main Location</NAME><PARENT>Primary</PARENT><ALTERID>5202</ALTERID><MASTERID>62</MASTERID></GODOWN>' +
         '</COLLECTION></DATA></BODY></ENVELOPE>';
       expect(parser.mapGodowns(xml)).toEqual([
-        { name: 'Main Location', parent: 'Primary', alterId: 5202 },
+        { name: 'Main Location', parent: 'Primary', alterId: 5202, masterId: 62, address: null },
       ]);
     });
 
-    it('mapCostCategories parses name/alterId (no Parent field — Cost Categories are flat)', () => {
+    // address added 2026-11-05 — real, non-synthetic data: VERIFIED live
+    // against AJP IMPEX PRIVATE LIMITED (From 25 )'s actual Godown "X
+    // Godown", which this project was previously dropping entirely despite
+    // it carrying a genuine address.
+    it('mapGodowns parses a real Godown\'s multi-line address, joined with newlines', () => {
       const xml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
-        '<COSTCATEGORY><NAME>Primary Cost Category</NAME><ALTERID>5201</ALTERID></COSTCATEGORY>' +
+        '<GODOWN><NAME>X Godown</NAME><PARENT>Main Location</PARENT><ALTERID>325690</ALTERID><MASTERID>27415</MASTERID>' +
+        '<ADDRESS.LIST><ADDRESS>Plot NO. 50, SEC.34</ADDRESS><ADDRESS>GURGAON HARYANA</ADDRESS></ADDRESS.LIST>' +
+        '</GODOWN>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      expect(parser.mapGodowns(xml)).toEqual([
+        {
+          name: 'X Godown',
+          parent: 'Main Location',
+          alterId: 325690,
+          masterId: 27415,
+          address: 'Plot NO. 50, SEC.34\nGURGAON HARYANA',
+        },
+      ]);
+    });
+
+    it('mapCostCategories parses name/alterId/masterId (no Parent field — Cost Categories are flat)', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<COSTCATEGORY><NAME>Primary Cost Category</NAME><ALTERID>5201</ALTERID><MASTERID>61</MASTERID></COSTCATEGORY>' +
         '</COLLECTION></DATA></BODY></ENVELOPE>';
       expect(parser.mapCostCategories(xml)).toEqual([
-        { name: 'Primary Cost Category', alterId: 5201 },
+        { name: 'Primary Cost Category', alterId: 5201, masterId: 61 },
       ]);
     });
 
-    it('mapVoucherTypes parses name/parent/alterId — VERIFIED live: 24 real types configured, every standard Tally one', () => {
+    it('mapVoucherTypes parses name/parent/alterId/masterId/numberingMethod/isDeemedPositive — VERIFIED live: 37 real types configured, including several company-custom ones', () => {
       const xml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
-        '<VOUCHERTYPE><NAME>Sales</NAME><PARENT>Sales</PARENT><ALTERID>100</ALTERID></VOUCHERTYPE>' +
-        '<VOUCHERTYPE><NAME>Credit Note</NAME><PARENT>Credit Note</PARENT><ALTERID>101</ALTERID></VOUCHERTYPE>' +
+        '<VOUCHERTYPE><NAME>Sales</NAME><PARENT>Sales</PARENT><ALTERID>100</ALTERID><MASTERID>42576</MASTERID>' +
+        '<NUMBERINGMETHOD>Automatic</NUMBERINGMETHOD><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE></VOUCHERTYPE>' +
+        '<VOUCHERTYPE><NAME>Credit Note</NAME><PARENT>Credit Note</PARENT><ALTERID>101</ALTERID><MASTERID>55</MASTERID>' +
+        '<NUMBERINGMETHOD>None</NUMBERINGMETHOD><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE></VOUCHERTYPE>' +
         '</COLLECTION></DATA></BODY></ENVELOPE>';
       expect(parser.mapVoucherTypes(xml)).toEqual([
-        { name: 'Sales', parent: 'Sales', alterId: 100 },
-        { name: 'Credit Note', parent: 'Credit Note', alterId: 101 },
+        {
+          name: 'Sales',
+          parent: 'Sales',
+          alterId: 100,
+          masterId: 42576,
+          numberingMethod: 'Automatic',
+          isDeemedPositive: true,
+        },
+        {
+          name: 'Credit Note',
+          parent: 'Credit Note',
+          alterId: 101,
+          masterId: 55,
+          numberingMethod: 'None',
+          isDeemedPositive: false,
+        },
       ]);
+    });
+
+    // masterId/category added 2026-11-05, VERIFIED live against a real
+    // company (116 real Cost Centres, e.g. "100 ML MOULD" -> MasterID
+    // 13695, Category "Primary Cost Category").
+    it('mapCostCentres parses name/parent/alterId/masterId/category', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<COSTCENTRE><NAME>100 ML MOULD</NAME><PARENT>Primary</PARENT><CATEGORY>Primary Cost Category</CATEGORY>' +
+        '<ALTERID>315590</ALTERID><MASTERID>13695</MASTERID></COSTCENTRE>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      expect(parser.mapCostCentres(xml)).toEqual([
+        { name: '100 ML MOULD', parent: 'Primary', alterId: 315590, masterId: 13695, category: 'Primary Cost Category' },
+      ]);
+    });
+  });
+
+  describe('mapGstRateSetupReport', () => {
+    // The "GST Rate Setup" report is a flat REPEATING report, each record's
+    // own tags appearing in document order (NOT grouped into one array per
+    // field across every record — an earlier version of this test/method
+    // wrongly assumed that shape and both have since been corrected) —
+    // VERIFIED live 2026-11-06 against AJP IMPEX PRIVATE LIMITED (From 25 )'s
+    // real report output. This sample is lifted directly from that capture:
+    // "Vehicle Running & Maintenance Exp" inherits (parens + entity-encoded
+    // ampersand), a rate-bucket HEADER row for "GST Rate-18%" follows (no
+    // GSTMASTERDISPNAME of its own, but still emits empty TAXTYPE/RATE/HSN
+    // tags — the exact shape that silently broke the original zip-by-index
+    // implementation on every real company, caught only by live
+    // verification, not by the then-720-green test suite), then "1000ml
+    // Apple Container" has its OWN explicit classification (no parens, a
+    // real HSN).
+    it("reads each record's own TAXTYPE/RATE/HSN from the slice between its GSTMASTERDISPNAME and the next record/header boundary, decoding entities and stripping Tally's resolved-value parens", () => {
+      const xml =
+        '<ENVELOPE>' +
+        '<GSTMASTERDISPNAME>Vehicle Running &amp; Maintenance Exp</GSTMASTERDISPNAME>' +
+        '<GSTRATEAPPLFROM>1-Apr-23</GSTRATEAPPLFROM>' +
+        '<GSTRATETAXTYPE>(Taxable)</GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE>(18 %)</GSTRATEIGSTRATE>' +
+        '<HSNSACAPPLFROM>1-Apr-23</HSNSACAPPLFROM>' +
+        '<HSNSACCODE></HSNSACCODE>' +
+        '<GSTRATENAMEWITHCOUNT>' +
+        '<GSTRATENAME>GST Rate-18%</GSTRATENAME>' +
+        '</GSTRATENAMEWITHCOUNT>' +
+        '<GSTRATEAPPLFROM></GSTRATEAPPLFROM>' +
+        '<GSTRATETAXTYPE></GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE></GSTRATEIGSTRATE>' +
+        '<HSNSACAPPLFROM></HSNSACAPPLFROM>' +
+        '<HSNSACCODE></HSNSACCODE>' +
+        '<GSTMASTERDISPNAME>1000ml Apple Container</GSTMASTERDISPNAME>' +
+        '<GSTRATEAPPLFROM>1-Dec-24</GSTRATEAPPLFROM>' +
+        '<GSTRATETAXTYPE>Taxable</GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE>18 %</GSTRATEIGSTRATE>' +
+        '<HSNSACAPPLFROM>1-Dec-24</HSNSACAPPLFROM>' +
+        '<HSNSACCODE>39239090</HSNSACCODE>' +
+        '</ENVELOPE>';
+
+      const result = parser.mapGstRateSetupReport(xml);
+
+      expect(result).toEqual(
+        new Map([
+          ['Vehicle Running & Maintenance Exp', { taxability: 'Taxable', rate: 18, hsnCode: null }],
+          ['1000ml Apple Container', { taxability: 'Taxable', rate: 18, hsnCode: '39239090' }],
+        ]),
+      );
+      // The header row itself must never surface as a resolved record.
+      expect(result.has('GST Rate-18%')).toBe(false);
+    });
+
+    it('treats an empty report as zero resolved records rather than an error', () => {
+      expect(parser.mapGstRateSetupReport('<ENVELOPE></ENVELOPE>')).toEqual(new Map());
+    });
+
+    it('keeps the first entry and drops later duplicates when the same name repeats (e.g. a Stock Item and a Stock Group sharing a name)', () => {
+      const xml =
+        '<ENVELOPE>' +
+        '<GSTMASTERDISPNAME>Acid</GSTMASTERDISPNAME>' +
+        '<GSTRATETAXTYPE>(Taxable)</GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE>(18 %)</GSTRATEIGSTRATE>' +
+        '<HSNSACCODE></HSNSACCODE>' +
+        '<GSTMASTERDISPNAME>Acid</GSTMASTERDISPNAME>' +
+        '<GSTRATETAXTYPE>(Exempt)</GSTRATETAXTYPE>' +
+        '<GSTRATEIGSTRATE>(Nil Rated)</GSTRATEIGSTRATE>' +
+        '<HSNSACCODE></HSNSACCODE>' +
+        '</ENVELOPE>';
+      expect(parser.mapGstRateSetupReport(xml)).toEqual(
+        new Map([['Acid', { taxability: 'Taxable', rate: 18, hsnCode: null }]]),
+      );
     });
   });
 
@@ -411,13 +1107,32 @@ describe('TallyResponseParser', () => {
         alterId: 7,
         alias: null,
         hsnCode: null,
+        hsnDescription: null,
+        hsnSourceOfDetails: null,
+        hsnClassificationName: null,
         gstRate: null,
         gstTaxability: null,
         itcIneligible: null,
+        gstRateDetails: [],
+        gstSourceOfDetails: null,
+        reverseChargeApplicable: null,
         itemType: null,
+        typeOfSupply: null,
         inventoryValuationMethod: null,
         salesAccount: null,
         purchaseAccount: null,
+        masterId: null,
+        category: null,
+        maintainInBatches: null,
+        costTrackingEnabled: null,
+        bomComponentCount: 0,
+        hasStandardCostRates: false,
+        hasStandardSellingRates: false,
+        openingRate: null,
+        effectiveCgstRate: null,
+        effectiveSgstRate: null,
+        effectiveIgstRate: null,
+        currencyCode: 'INR',
       });
       expect(items[1]).toEqual({
         name: 'Widget B',
@@ -431,13 +1146,32 @@ describe('TallyResponseParser', () => {
         alterId: null,
         alias: null,
         hsnCode: null,
+        hsnDescription: null,
+        hsnSourceOfDetails: null,
+        hsnClassificationName: null,
         gstRate: null,
         gstTaxability: null,
         itcIneligible: null,
+        gstRateDetails: [],
+        gstSourceOfDetails: null,
+        reverseChargeApplicable: null,
         itemType: null,
+        typeOfSupply: null,
         inventoryValuationMethod: null,
         salesAccount: null,
         purchaseAccount: null,
+        masterId: null,
+        category: null,
+        maintainInBatches: null,
+        costTrackingEnabled: null,
+        bomComponentCount: 0,
+        hasStandardCostRates: false,
+        hasStandardSellingRates: false,
+        openingRate: null,
+        effectiveCgstRate: null,
+        effectiveSgstRate: null,
+        effectiveIgstRate: null,
+        currencyCode: 'INR',
       });
     });
 
@@ -560,8 +1294,55 @@ describe('TallyResponseParser', () => {
           amount: 10000,
           discountPercent: null,
           accountLedgerName: null,
+          gstOverrideClassification: null,
+          gstIneligibleItc: null,
         },
       ]);
+    });
+
+    // Added 2026-11-12 — found via Tally's own official TDL developer
+    // reference (GSTOvrdnIsRevChargeAppl on the Voucher object,
+    // GSTOvrdnClassification/GSTOvrdnIneligibleITC on Voucher Ledger
+    // Entry/Voucher Inventory Entry — see TallyVoucher.
+    // isReverseChargeApplicable's doc comment), then VERIFIED live against
+    // a real posted Invoice (AJP/26-27/167, AlterID 776587): all three
+    // resolve, empty/"No" on that sales voucher (nothing to override on an
+    // outward supply). The non-empty case below is SYNTHETIC — this
+    // company's real data has no example of an actual override — but uses
+    // the exact real tag names/shape confirmed live.
+    it('parses ISREVERSECHARGEAPPLICABLE at the voucher level and GSTOVRDNCLASSIFICATION/GSTOVRDNINELIGIBLEITC per ledger/inventory entry', () => {
+      const xml =
+        '<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA>' +
+        '<TALLYMESSAGE><VOUCHER VCHTYPE="Purchase">' +
+        '<ISREVERSECHARGEAPPLICABLE>Yes</ISREVERSECHARGEAPPLICABLE>' +
+        '<ALLLEDGERENTRIES.LIST><LEDGERNAME>Exempt Expense</LEDGERNAME>' +
+        '<GSTOVRDNCLASSIFICATION>Nil Rated</GSTOVRDNCLASSIFICATION>' +
+        '<GSTOVRDNINELIGIBLEITC>Yes</GSTOVRDNINELIGIBLEITC></ALLLEDGERENTRIES.LIST>' +
+        '<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Imported Widget</STOCKITEMNAME>' +
+        '<GSTOVRDNCLASSIFICATION>Nil Rated</GSTOVRDNCLASSIFICATION>' +
+        '<GSTOVRDNINELIGIBLEITC>Yes</GSTOVRDNINELIGIBLEITC></ALLINVENTORYENTRIES.LIST>' +
+        '</VOUCHER></TALLYMESSAGE>' +
+        '</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.isReverseChargeApplicable).toBe(true);
+      expect(voucher.ledgerEntries[0]).toMatchObject({
+        gstOverrideClassification: 'Nil Rated',
+        gstIneligibleItc: true,
+      });
+      expect(voucher.inventoryEntries[0]).toMatchObject({
+        gstOverrideClassification: 'Nil Rated',
+        gstIneligibleItc: true,
+      });
+
+      // Real data (salesVoucher, same fixture as the test above): a sales
+      // invoice with nothing overridden parses to null/null, not a
+      // fabricated false/empty-string.
+      const [realVoucher] = parser.mapVouchers(salesVoucher);
+      expect(realVoucher.isReverseChargeApplicable).toBeNull();
+      expect(realVoucher.inventoryEntries[0]).toMatchObject({
+        gstOverrideClassification: null,
+        gstIneligibleItc: null,
+      });
     });
 
     it('parses PARTYGSTIN/PLACEOFSUPPLY, null when absent', () => {

@@ -11,7 +11,7 @@ import { useSelectedCompany } from '../SelectedCompanyContext';
 import { ErrorBanner } from './JsonView';
 import { ResultView } from './ResultView';
 import { IconCheck, IconDownload, IconLayers } from './Icons';
-import { EmptyState, Spinner } from './ui';
+import { EmptyState, saveBlob, Spinner } from './ui';
 
 const POLL_INTERVAL_MS = 2000;
 /** Above this many rows, JsonView's unguarded JSON.stringify can visibly
@@ -35,15 +35,6 @@ const ZOHO_ENTITY_LABELS: Record<ZohoEntityKey, string> = {
   STOCK_JOURNAL: 'Stock Journal',
 };
 const ZOHO_ENTITY_KEYS = Object.keys(ZOHO_ENTITY_LABELS) as ZohoEntityKey[];
-
-function saveBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
-}
 
 /** "VOUCHERS:Sales" -> "Sales vouchers", "STOCK_ITEMS" -> "Stock Items". */
 function rawEntityLabel(entityType: string): string {

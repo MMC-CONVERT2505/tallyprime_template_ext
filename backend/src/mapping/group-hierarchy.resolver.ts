@@ -56,6 +56,19 @@ export class GroupHierarchyResolver {
   }
 
   /**
+   * A group's own immediate Parent, as extracted — the raw lookup
+   * resolveToStandardGroup climbs repeatedly. Added 2026-11-10 to build
+   * Tally's own "Under: <Parent> (<Grandparent>)" display (see
+   * ledger.mapper.ts's "Under" column) — null when `name` isn't in this
+   * company's Group extract (a standard root like "Primary" has no Parent
+   * of its own) or has no parent set.
+   */
+  getParent(name: string | null): string | null {
+    if (!name) return null;
+    return this.parentByName.get(name) ?? null;
+  }
+
+  /**
    * Returns the nearest standard ancestor group name, or the input itself if
    * it's already standard, or null if the chain runs out without hitting one
    * (a custom root group, "Primary", or a name absent from the Group extract).

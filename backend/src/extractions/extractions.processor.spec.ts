@@ -502,4 +502,175 @@ describe('ExtractionsProcessor', () => {
       expect(notifications.sendExtractionComplete).not.toHaveBeenCalled();
     });
   });
+
+  // Added 2026-11-13 — CUSTOMER/VENDOR are DERIVED from Ledgers+Groups, not
+  // raw Tally masters: they fetch Groups+Ledgers directly (independent of
+  // any Full Sync having run) and filter to the ledgers whose parent
+  // resolves to Sundry Debtors/Sundry Creditors — see isDerivedLedgerType's
+  // doc comment. Deliberately returns the RAW TallyLedger objects, not
+  // reshaped into any Zoho column scheme (COA was dropped the same day —
+  // see EXTRACTABLE_TYPES' doc comment in extraction-action.map.ts).
+  describe('Derived-ledger dispatch (CUSTOMER/VENDOR)', () => {
+    const baseLedger = {
+      description: null,
+      openingBalance: null,
+      closingBalance: null,
+      alterId: 1,
+      reservedName: null,
+      gstin: null,
+      gstRegistrationType: null,
+      gstPlaceOfSupply: null,
+      panNumber: null,
+      email: null,
+      phone: null,
+      mobile: null,
+      billingAddress: null,
+      billingState: null,
+      billingCountry: null,
+      billingPincode: null,
+      bankName: null,
+      bankAccountNumber: null,
+      website: null,
+      creditLimit: null,
+      contactPersonName: null,
+      mailingName: null,
+      creditPeriod: null,
+    };
+
+    function makeDerivedDeps(getGroups: jest.Mock, getLedgers: jest.Mock) {
+      const deps = makeDeps({ getLedgers });
+      deps.masters.getGroups = getGroups;
+      return deps;
+    }
+
+    it('COA (local mode): returns every RAW ledger exactly as getLedgers produced it (no filtering, no re-enrichment)', async () => {
+      // getLedgers itself now computes `under` internally (added
+      // 2026-11-13, see MasterExtractionService.getLedgers' doc comment) —
+      // dispatchDerivedLedgers no longer needs its own
+      // GroupHierarchyResolver pass for COA, so this test fixes the mocked
+      // getLedgers result as already carrying `under` and asserts COA is a
+      // pure pass-through, not a re-computation.
+      const getGroups = jest.fn().mockResolvedValue([
+        { name: 'Loans & Advances (Asset)', parent: 'Current Assets' },
+      ]);
+      const getLedgers = jest.fn().mockResolvedValue([
+        {
+          ...baseLedger,
+          name: 'Advance for Land-CP3',
+          parent: 'Loans & Advances (Asset)',
+          masterId: 15622,
+          under: 'Current Assets',
+        },
+        { ...baseLedger, name: 'Cash', parent: 'Cash-in-Hand', masterId: 31, under: null },
+      ]);
+      const { processor, redis } = makeDerivedDeps(getGroups, getLedgers);
+
+      await processor.process({
+        data: {
+          mode: 'local',
+          extractionJobId: 'job-coa',
+          type: 'COA',
+          payload: { company: 'ABC Ltd' },
+        },
+        attemptsMade: 0,
+        opts: { attempts: 1 },
+        processedOn: Date.now(),
+        isFailed: jest.fn().mockResolvedValue(true),
+      } as any);
+
+      expect(getLedgers).toHaveBeenCalledWith('ABC Ltd', undefined, undefined, undefined, 'job-coa');
+      const [, storedJson] = redis.set.mock.calls[0];
+      const rows = JSON.parse(storedJson);
+      // No filtering — both ledgers come through, unlike CUSTOMER/VENDOR.
+      expect(rows).toHaveLength(2);
+      const advance = rows.find((r: any) => r.name === 'Advance for Land-CP3');
+      expect(advance.under).toBe('Current Assets');
+      const cash = rows.find((r: any) => r.name === 'Cash');
+      expect(cash.under).toBeNull();
+    });
+
+    it('CUSTOMER (local mode): fetches Groups then Ledgers and returns the RAW ledgers whose parent resolves to Sundry Debtors, dropping the rest', async () => {
+      const getGroups = jest.fn().mockResolvedValue([{ name: 'Sundry Debtors', parent: null }]);
+      const getLedgers = jest.fn().mockResolvedValue([
+        { ...baseLedger, name: 'ABC Traders', parent: 'Sundry Debtors', masterId: 10 },
+        { ...baseLedger, name: 'Cash', parent: 'Cash-in-Hand', masterId: 11 },
+      ]);
+      const { processor, redis } = makeDerivedDeps(getGroups, getLedgers);
+
+      await processor.process({
+        data: {
+          mode: 'local',
+          extractionJobId: 'job-customer',
+          type: 'CUSTOMER',
+          payload: { company: 'ABC Ltd' },
+        },
+        attemptsMade: 0,
+        opts: { attempts: 1 },
+        processedOn: Date.now(),
+        isFailed: jest.fn().mockResolvedValue(true),
+      } as any);
+
+      expect(getGroups).toHaveBeenCalledWith('ABC Ltd');
+      expect(getLedgers).toHaveBeenCalledWith('ABC Ltd', undefined, undefined, undefined, 'job-customer');
+      const [, storedJson] = redis.set.mock.calls[0];
+      const rows = JSON.parse(storedJson);
+      expect(rows).toHaveLength(1);
+      // Raw TallyLedger field names (name/parent/masterId), not any
+      // Zoho-shaped column like "Display Name"/"Account Name".
+      expect(rows[0].name).toBe('ABC Traders');
+      expect(rows[0].parent).toBe('Sundry Debtors');
+      expect(rows[0].masterId).toBe(10);
+    });
+
+    it('VENDOR (local mode): filters to Sundry Creditors via a GroupHierarchyResolver built from the fetched Groups (resolving a custom sub-group up the chain)', async () => {
+      const getGroups = jest.fn().mockResolvedValue([{ name: 'Transporters', parent: 'Sundry Creditors' }]);
+      const getLedgers = jest.fn().mockResolvedValue([
+        { ...baseLedger, name: 'Best Trans Logistics', parent: 'Transporters', masterId: 20 },
+        { ...baseLedger, name: 'Cash', parent: 'Cash-in-Hand', masterId: 21 },
+      ]);
+      const { processor, redis } = makeDerivedDeps(getGroups, getLedgers);
+
+      await processor.process({
+        data: {
+          mode: 'local',
+          extractionJobId: 'job-vendor',
+          type: 'VENDOR',
+          payload: { company: 'ABC Ltd' },
+        },
+        attemptsMade: 0,
+        opts: { attempts: 1 },
+        processedOn: Date.now(),
+        isFailed: jest.fn().mockResolvedValue(true),
+      } as any);
+
+      const [, storedJson] = redis.set.mock.calls[0];
+      const rows = JSON.parse(storedJson);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].name).toBe('Best Trans Logistics');
+    });
+
+    it('rejects CUSTOMER/VENDOR for agent-mode jobs with a clear error instead of silently mis-dispatching', async () => {
+      const { processor, tunnel, masters } = makeDeps();
+
+      await expect(
+        processor.process({
+          data: {
+            mode: 'agent',
+            extractionJobId: 'job-agent-vendor',
+            connectionId: 'conn-1',
+            type: 'VENDOR',
+            payload: { company: 'ABC Ltd' },
+            notifyEmail: 'user@example.com',
+          },
+          attemptsMade: 0,
+          opts: { attempts: 1 },
+          processedOn: Date.now(),
+          isFailed: jest.fn().mockResolvedValue(true),
+        } as any),
+      ).rejects.toThrow(/not yet supported for agent-mediated/);
+      expect(tunnel.sendCommand).not.toHaveBeenCalled();
+      expect(masters.getGroups).not.toHaveBeenCalled();
+    });
+  });
+
 });

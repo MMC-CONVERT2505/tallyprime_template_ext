@@ -104,6 +104,12 @@ export class EnvelopeBuilder {
    * Lists companies currently loaded in Tally. Needs no company scope, so it is
    * the ideal connectivity probe AND a discovery call (you learn the exact
    * company-name strings you must match elsewhere).
+   *
+   * ISBATCHWISEON/ISCOSTTRACKINGON/ISTCSON added 2026-11-14 — see
+   * TallyCompany.stockItemsUseBatches' doc comment for the live verification
+   * (wildcard NATIVEMETHOD=* probe of the Company object, same field names
+   * Tally reuses at the Stock Item level) and the three sibling screenshot
+   * toggles confirmed absent from that same dump.
    */
   buildCompaniesRequest(): string {
     const collection = `
@@ -113,6 +119,9 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>StartingFrom</NATIVEMETHOD>
         <NATIVEMETHOD>BooksFrom</NATIVEMETHOD>
         <NATIVEMETHOD>Guid</NATIVEMETHOD>
+        <NATIVEMETHOD>ISBATCHWISEON</NATIVEMETHOD>
+        <NATIVEMETHOD>ISCOSTTRACKINGON</NATIVEMETHOD>
+        <NATIVEMETHOD>ISTCSON</NATIVEMETHOD>
       </COLLECTION>`;
     return this.buildCollectionRequest(TALLY_REPORTS.LIST_OF_COMPANIES, collection);
   }
@@ -170,7 +179,121 @@ export class EnvelopeBuilder {
    * TEXT moved out to this JSDoc instead (fields unchanged) succeeds. Same
    * family of TDL-parser fragility as buildStockItemsRequest's doc comment
    * below — any new field's rationale belongs here, in a real TS comment,
-   * never as a third inline XML comment in this specific collection.
+   * never as a third inline XML comment in this specific collection. This is
+   * exactly why the 2026-11-04 fields below are documented HERE, not as a
+   * third inline comment.
+   *
+   * MasterID/LANGUAGENAME.LIST/IFSCODE/BRANCHNAME/SWIFTCODE/
+   * BANKACCHOLDERNAME/BANKBSRCODE/GSTTYPEOFSUPPLY/HSNDETAILS.LIST/
+   * GSTDETAILS.LIST added 2026-11-04, VERIFIED live against two real
+   * ledgers on AJP IMPEX PRIVATE LIMITED (From 25 ) — not guessed, and
+   * tested cautiously via a minimal-risk AlterID-scoped probe (never a
+   * name-based filter — see TransactionExtractionService's own established
+   * reasoning for why, and MasterExtractionService.fetchLedgersBatched's for
+   * the AlterID-batching precedent this reused):
+   *   - MasterID: standard NATIVEMETHOD, same confidence as every other
+   *     MasterID in this project.
+   *   - LANGUAGENAME.LIST: requested explicitly for safety even though every
+   *     live response saw it included by default — same "don't trust an
+   *     implicit default field set" lesson buildVouchersRequest's own doc
+   *     comment already documents for a different master type. Holds a
+   *     Ledger's alias as a SECOND entry (see
+   *     TallyResponseParser.readLedgerAlias's doc comment) — NOT the flat
+   *     ALIAS NATIVEMETHOD TallyStockItem uses, confirmed that returns
+   *     nothing at all for a Ledger.
+   *   - IFSCODE/BRANCHNAME/SWIFTCODE/BANKACCHOLDERNAME/BANKBSRCODE: a
+   *     SEPARATE, flat field set from PAYMENTDETAILS.LIST's own nested
+   *     IFSCODE/PAYMENTFAVOURING (a vendor's e-payment favouring info, a
+   *     different Tally concept) — confirmed live on a real bank ledger
+   *     whose PAYMENTDETAILS.LIST was entirely empty yet this flat set was
+   *     fully populated, matching Tally's own "Bank Account Details" screen
+   *     exactly (Branch "Golf Course Road", IFS Code "AUBL0002634", SWIFT
+   *     Code "AUBLINBBXXX", A/c Holder's Name "AJP IMPEX PVT LTD", BSR Code
+   *     "002634"). Tally's UI also shows "Client Code" and "Bank Name"
+   *     ("AU Small Finance Bank (India)") on this same screen; at the time
+   *     neither's real field name was found despite testing over a dozen
+   *     plausible candidates against this one live ledger.
+   *   - BANKINGCONFIGBANK: the real "Bank Name" field — added 2026-11-13
+   *     after the above conclusion was proven INCOMPLETE on a SECOND real
+   *     bank ledger ("BANK OF BARODA-01070200001187", MasterID 3847): this
+   *     field resolved to "Bank of Baroda (India)", exactly matching
+   *     Tally's own "Bank Account Details" screen, while that ledger's
+   *     PAYMENTDETAILS.LIST was genuinely empty (so the bankName fallback
+   *     below never fired for it).
+   *   - CLIENTCODE: the real "Client Code" field — added 2026-11-14 after a
+   *     direct wildcard NATIVEMETHOD=* dump against this same AU SF BANK
+   *     ledger turned up a genuine (if empty) CLIENTCODE tag — the earlier
+   *     "no field resembles client at all" conclusion in TallyLedger.
+   *     clientCode's doc comment missed it because it came back empty, not
+   *     because the name was never tried (CLIENTCODE was one of the dozen
+   *     candidates). A follow-up company-wide scan (all 8,195 real ledgers,
+   *     fetching just Name/Parent/MasterID/CLIENTCODE/HASCLIENTCODE)
+   *     confirmed it's genuinely unset everywhere right now — wired up
+   *     anyway so it reports a real value the moment any ledger has one,
+   *     instead of staying hardcoded null.
+   *   - GSTTYPEOFSUPPLY/HSNDETAILS.LIST/GSTDETAILS.LIST: a Ledger can carry
+   *     its own HSN/GST classification exactly like a Stock Item — confirmed
+   *     live on a real ledger ("20101 10 AMP 1 WAY SWITCH -FIANA") used to
+   *     post GST-rated income directly, HSN "8536"/description "SOCKET"/
+   *     Taxable/CGST 14+SGST 14+IGST 28/"Services". Same fields, same
+   *     readers as buildStockItemsRequest's — reused unmodified.
+   *
+   * TDS/TCS/MSME/contact fields below added 2026-11-11 for Customer.xlsx/
+   * Vendor.xlsx — VERIFIED live against real Sundry Debtor/Creditor ledgers
+   * on this exact company, not guessed:
+   *   - ISTDSAPPLICABLE/ISTCSAPPLICABLE: a flat Yes/No, populated on every
+   *     one of 8,195 real ledgers (5 genuinely "Yes" for TCS, 2 for TDS).
+   *   - TDSDEDUCTEETYPE: real value "Individual/HUF - Resident" confirmed
+   *     (MasterID 2668) — the sibling TDSDEDUCTEETYPEMST field tested
+   *     alongside it was NEVER populated on any of the 8,195 (an internal
+   *     master-reference id, not the display text), so only this one is
+   *     fetched.
+   *   - TDSDEDUCTEESPECIALRATE: a per-party TDS rate override, 0 by default
+   *     (every real ledger has SOME value, never blank).
+   *   - DEDUCTINSAMEVCHRULES.LIST: confirmed real and populated (2 real
+   *     ledgers) — carries a NATUREOFPAYMENT sub-field; this project only
+   *     needs "is this rule configured at all" (see TallyLedger.
+   *     deductTdsInSameVoucher's doc comment), so no narrower NATIVEMETHOD
+   *     is fetched for its internals.
+   *   - LEDGERFAX/EMAILCC/NARRATION: flat fields, confirmed populated (9/
+   *     35/1 real ledgers respectively) — NARRATION is this project's best
+   *     match for the Ledger Alteration screen's "Notes" row (a real,
+   *     sensible value was found there: "New Property-Plot CP-3").
+   *   - ISCOSTCENTRESON: confirmed real, PER-LEDGER (not the company-wide
+   *     F11 feature toggle of the same display name) — "Apply Cost Centres
+   *     for Ledgers" on this specific ledger's own configuration.
+   *   - MSMEREGISTRATIONDETAILS.LIST: confirmed real and populated
+   *     (MasterID 39271) — ENTERPRISETYPE "Micro"/UDYAMREGNUMBER "UDYAM-
+   *     HR-05-0023635"/MSMEACTIVITYTYPE "Manufacturing", exactly the "Type
+   *     of Enterprise"/"UDYAM Registration Number"/"Activity Type" fields
+   *     requested. The flat legacy MSMEREGNUMBER field (tested alongside
+   *     it) was never populated on any real ledger — dead on this Tally
+   *     version, same pattern as BANKDETAILS above.
+   *   - CONTACTDETAILS.LIST: confirmed real, populated on 5,593/8,195 real
+   *     ledgers — NOT a second phone number as the UI label might suggest;
+   *     it's a marker of WHICH of this ledger's existing contact numbers
+   *     (e.g. "Primary Mobile No.") is flagged ISDEFAULTWHATSAPPNUM — see
+   *     TallyLedger.defaultWhatsAppContactLabel's doc comment.
+   *   - LEDMULTIADDRESSLIST.LIST: confirmed real, populated on 62/8,195 real
+   *     ledgers (e.g. a genuine "BRANCH OFFICE:-" with its own address/GST
+   *     registration type) — Tally's "Set/alter multiple mailing details"
+   *     feature.
+   *   - Searched exhaustively (two real ledgers: one with historical TCS
+   *     category data, one with ISTCSAPPLICABLE currently "Yes") for a
+   *     "Buyer/Lessee Type" TCS classification field — none found anywhere
+   *     in either ledger's COMPLETE native field set (probed with a
+   *     wildcard `*` NATIVEMETHOD, not a guessed subset). Not implemented;
+   *     a genuine gap in what this Tally version's TDL surface exposes for
+   *     this specific concept, not an oversight.
+   *   - GSTAPPLICABLE: added 2026-11-14 for the COA function's "GST
+   *     Applicability" field — VERIFIED live against "20101 10 AMP 1 WAY
+   *     SWITCH -FIANA" (MasterID 2559): resolves to "Applicable" (after
+   *     stripping Tally's own internal level-marker prefix, same as every
+   *     other enum-style field this project reads). A flat, top-level
+   *     field alongside TDSAPPLICABLE/TCSAPPLICABLE — NOT nested in
+   *     GSTDETAILS.LIST, and a genuinely different field from
+   *     ISGSTAPPLICABLE (confirmed both present and distinct on the same
+   *     ledger: GSTAPPLICABLE="Applicable", ISGSTAPPLICABLE="No").
    */
   buildLedgersRequest(
     company: string,
@@ -243,6 +366,31 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>LEDGERCONTACT</NATIVEMETHOD>
         <NATIVEMETHOD>MAILINGNAME</NATIVEMETHOD>
         <NATIVEMETHOD>BILLCREDITPERIOD</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
+        <NATIVEMETHOD>LANGUAGENAME.LIST</NATIVEMETHOD>
+        <NATIVEMETHOD>IFSCODE</NATIVEMETHOD>
+        <NATIVEMETHOD>BRANCHNAME</NATIVEMETHOD>
+        <NATIVEMETHOD>SWIFTCODE</NATIVEMETHOD>
+        <NATIVEMETHOD>BANKACCHOLDERNAME</NATIVEMETHOD>
+        <NATIVEMETHOD>BANKBSRCODE</NATIVEMETHOD>
+        <NATIVEMETHOD>BANKINGCONFIGBANK</NATIVEMETHOD>
+        <NATIVEMETHOD>CLIENTCODE</NATIVEMETHOD>
+        <NATIVEMETHOD>GSTAPPLICABLE</NATIVEMETHOD>
+        <NATIVEMETHOD>GSTTYPEOFSUPPLY</NATIVEMETHOD>
+        <NATIVEMETHOD>HSNDETAILS.LIST</NATIVEMETHOD>
+        <NATIVEMETHOD>GSTDETAILS.LIST</NATIVEMETHOD>
+        <NATIVEMETHOD>ISTDSAPPLICABLE</NATIVEMETHOD>
+        <NATIVEMETHOD>TDSDEDUCTEETYPE</NATIVEMETHOD>
+        <NATIVEMETHOD>TDSDEDUCTEESPECIALRATE</NATIVEMETHOD>
+        <NATIVEMETHOD>DEDUCTINSAMEVCHRULES.LIST</NATIVEMETHOD>
+        <NATIVEMETHOD>ISTCSAPPLICABLE</NATIVEMETHOD>
+        <NATIVEMETHOD>ISCOSTCENTRESON</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDGERFAX</NATIVEMETHOD>
+        <NATIVEMETHOD>EMAILCC</NATIVEMETHOD>
+        <NATIVEMETHOD>NARRATION</NATIVEMETHOD>
+        <NATIVEMETHOD>MSMEREGISTRATIONDETAILS.LIST</NATIVEMETHOD>
+        <NATIVEMETHOD>CONTACTDETAILS.LIST</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.LIST</NATIVEMETHOD>
         ${this.alterIdRangeFilterRef(alterIdRange)}
       </COLLECTION>${this.alterIdRangeFormula(alterIdRange)}`;
     return this.buildCollectionRequest(
@@ -270,11 +418,46 @@ export class EnvelopeBuilder {
   }
 
   /**
-   * Group master export: Name, Parent, AlterID. Groups have no Zoho
-   * counterpart of their own — this exists purely to resolve which standard
-   * Tally chart-of-accounts group a custom sub-group (created by the user,
-   * e.g. "Employee" or "Reimbursement Payable") ultimately rolls up to. See
-   * src/mapping/group-hierarchy.resolver.ts.
+   * Group master export: Name, Parent, AlterID, MasterID, and this Group's
+   * own (not cascaded/inherited — see TallyGroup's doc comment) GST
+   * classification. Groups have no Zoho counterpart of their own — the
+   * Name/Parent/AlterID fields exist purely to resolve which standard Tally
+   * chart-of-accounts group a custom sub-group (created by the user, e.g.
+   * "Employee" or "Reimbursement Payable") ultimately rolls up to (see
+   * src/mapping/group-hierarchy.resolver.ts); MasterID/GSTDETAILS.LIST were
+   * added 2026-11-04 for direct Group-level GST reporting.
+   *
+   * MasterID: a standard NATIVEMETHOD on every Tally master object — same
+   * confidence as Name/Parent/AlterID above, not independently flagged.
+   *
+   * GSTDETAILS.LIST: reuses the identical field (same TDL list name,
+   * TallyResponseParser.readLatestGstDetails unmodified) already VERIFIED
+   * live for TallyStockItem — see TallyGroup's own doc comment for why this
+   * is a reasonable, grounded reuse (not a blind guess), and for the
+   * CONFIRMED (not just predicted) finding specific to Group on this real
+   * company: every one of its 382 Groups inherits its GST classification
+   * from Company rather than overriding it, so GSTDETAILS.LIST comes back
+   * with no TAXABILITY/rate for any of them, even though Tally's UI may show
+   * a resolved non-null rate. Kept (not removed) because the field is real
+   * and correct for a company whose Groups DO carry an explicit override —
+   * see buildStockGroupsRequest's doc comment for where this company's own
+   * real, currently-populated classification actually lives instead.
+   *
+   * No inline XML comment added inside this <COLLECTION> body — see
+   * buildStockItemsRequest's doc comment for the live-confirmed fragility
+   * (a comment between two <NATIVEMETHOD> tags has made Tally reject an
+   * otherwise-valid request outright on this project's own Tally build).
+   *
+   * HSNDETAILS.LIST added 2026-11-10 — Groups were the only one of
+   * Ledger/StockItem/StockGroup/Group not requesting this at all, despite
+   * carrying it (VERIFIED live against "Advance for Land-CP3", MasterID
+   * 15622: a real HSNDETAILS.LIST entry with SRCOFHSNDETAILS "As per
+   * Company/Group", same inheritance shape as GSTDETAILS.LIST). Reused
+   * unmodified, same reader as every other master type.
+   *
+   * GSTAPPLICABLE added 2026-11-14 alongside the same field on
+   * buildLedgersRequest — see that doc comment for the live verification
+   * (confirmed present, empty, on "Advance for Land-CP3").
    */
   buildGroupsRequest(company: string): string {
     const collection = `
@@ -283,6 +466,10 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>Name</NATIVEMETHOD>
         <NATIVEMETHOD>Parent</NATIVEMETHOD>
         <NATIVEMETHOD>AlterID</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
+        <NATIVEMETHOD>HSNDETAILS.LIST</NATIVEMETHOD>
+        <NATIVEMETHOD>GSTDETAILS.LIST</NATIVEMETHOD>
+        <NATIVEMETHOD>GSTAPPLICABLE</NATIVEMETHOD>
       </COLLECTION>`;
     return this.buildCollectionRequest('Lean Groups', collection, company);
   }
@@ -353,6 +540,17 @@ export class EnvelopeBuilder {
    * outside this template literal — like this one — never inside the wire
    * payload itself.
    */
+  /**
+   * MasterID/Category/IsBatchWiseOn/IsCostTrackingOn/ComponentList/
+   * StandardCostList/StandardPriceList/OpeningRate added 2026-11-12,
+   * VERIFIED live against "130ML HANDSOME PAPER CUP" (MasterID 6480) in
+   * AJP IMPEX PRIVATE LIMITED (From 25 ) — these do NOT appear under the
+   * NATIVEMETHOD=* wildcard dump and must be requested explicitly by name
+   * (same quirk as Ledger/StockGroup MasterID). PartNo/PartNumber were also
+   * probed and confirmed to NOT resolve at all under this Tally build (no
+   * tag is emitted, not even empty) — genuinely unexportable here, not a
+   * request bug.
+   */
   buildStockItemsRequest(
     company: string,
     fromDate?: string,
@@ -368,10 +566,18 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>BaseUnits</NATIVEMETHOD>
         <NATIVEMETHOD>OpeningBalance</NATIVEMETHOD>
         <NATIVEMETHOD>OpeningValue</NATIVEMETHOD>
+        <NATIVEMETHOD>OpeningRate</NATIVEMETHOD>
         <NATIVEMETHOD>ClosingBalance</NATIVEMETHOD>
         <NATIVEMETHOD>ClosingValue</NATIVEMETHOD>
         <NATIVEMETHOD>AlterID</NATIVEMETHOD>
         <NATIVEMETHOD>ALIAS</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
+        <NATIVEMETHOD>Category</NATIVEMETHOD>
+        <NATIVEMETHOD>IsBatchWiseOn</NATIVEMETHOD>
+        <NATIVEMETHOD>IsCostTrackingOn</NATIVEMETHOD>
+        <NATIVEMETHOD>ComponentList.List</NATIVEMETHOD>
+        <NATIVEMETHOD>StandardCostList.List</NATIVEMETHOD>
+        <NATIVEMETHOD>StandardPriceList.List</NATIVEMETHOD>
         <NATIVEMETHOD>HSNDETAILS.LIST</NATIVEMETHOD>
         <NATIVEMETHOD>GSTDETAILS.LIST</NATIVEMETHOD>
         <NATIVEMETHOD>GSTTYPEOFSUPPLY</NATIVEMETHOD>
@@ -403,6 +609,14 @@ export class EnvelopeBuilder {
    * Cost Centre master export: Name, Parent, AlterID — same lean shape as
    * buildGroupsRequest. Maps to Zoho Books' "Reporting Tag" import
    * (Master and Invoice or Bill/Class.xlsx).
+   *
+   * MasterID/Category added 2026-11-05, VERIFIED live against a real company
+   * (AJP IMPEX PRIVATE LIMITED (From 25 ), 116 real Cost Centres) — part of a
+   * systematic audit that found MasterID missing from every remaining master
+   * type below, not just the ones a specific screenshot had flagged. Category
+   * is a real, populated flat field (the Cost Category this Cost Centre
+   * rolls up to, e.g. "Primary Cost Category") — see TallyCostCentre's doc
+   * comment.
    */
   buildCostCentresRequest(company: string): string {
     const collection = `
@@ -411,6 +625,8 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>Name</NATIVEMETHOD>
         <NATIVEMETHOD>Parent</NATIVEMETHOD>
         <NATIVEMETHOD>AlterID</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
+        <NATIVEMETHOD>Category</NATIVEMETHOD>
       </COLLECTION>`;
     return this.buildCollectionRequest('Lean Cost Centres', collection, company);
   }
@@ -428,6 +644,23 @@ export class EnvelopeBuilder {
    * enough on any real company to need AlterID batching the way Ledgers/
    * Stock Items do.
    */
+  /**
+   * MasterID/HSNDETAILS.LIST/GSTDETAILS.LIST added 2026-11-04, VERIFIED live
+   * against a real company (AJP IMPEX PRIVATE LIMITED (From 25 )) via a
+   * direct TYPE=StockGroup Collection probe — not guessed. Unlike the
+   * analogous fields on buildGroupsRequest (confirmed universally inherited/
+   * null for that master type on this same company — see TallyGroup's doc
+   * comment), Stock Groups genuinely carry their own explicit GST
+   * classification here (e.g. "Garbage Bags in Kgs." -> HSN 3923, Taxable,
+   * CGST 9 + SGST/UTGST 9 + IGST 18). Same field names/shape already
+   * VERIFIED live for buildStockItemsRequest — reused unmodified, not a
+   * separate guess, since Tally's HSN/GST classification is one shared
+   * subsystem across StockItem/StockGroup/Group.
+   *
+   * No inline XML comment added inside this <COLLECTION> body — see
+   * buildStockItemsRequest's doc comment for the live-confirmed fragility
+   * this avoids.
+   */
   buildStockGroupsRequest(company: string): string {
     const collection = `
       <COLLECTION NAME="Lean Stock Groups" ISINITIALIZE="Yes">
@@ -435,10 +668,15 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>Name</NATIVEMETHOD>
         <NATIVEMETHOD>Parent</NATIVEMETHOD>
         <NATIVEMETHOD>AlterID</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
+        <NATIVEMETHOD>HSNDETAILS.LIST</NATIVEMETHOD>
+        <NATIVEMETHOD>GSTDETAILS.LIST</NATIVEMETHOD>
       </COLLECTION>`;
     return this.buildCollectionRequest('Lean Stock Groups', collection, company);
   }
 
+  /** MasterID added 2026-11-05 — see buildCostCentresRequest's doc comment
+   *  for the audit this was part of. VERIFIED live (e.g. 551 for "15gm"). */
   buildStockCategoriesRequest(company: string): string {
     const collection = `
       <COLLECTION NAME="Lean Stock Categories" ISINITIALIZE="Yes">
@@ -446,10 +684,12 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>Name</NATIVEMETHOD>
         <NATIVEMETHOD>Parent</NATIVEMETHOD>
         <NATIVEMETHOD>AlterID</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
       </COLLECTION>`;
     return this.buildCollectionRequest('Lean Stock Categories', collection, company);
   }
 
+  /** MasterID added 2026-11-05 — see buildCostCentresRequest's doc comment. */
   buildUnitsRequest(company: string): string {
     const collection = `
       <COLLECTION NAME="Lean Units" ISINITIALIZE="Yes">
@@ -459,10 +699,12 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>IsSimpleUnit</NATIVEMETHOD>
         <NATIVEMETHOD>DecimalPlaces</NATIVEMETHOD>
         <NATIVEMETHOD>AlterID</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
       </COLLECTION>`;
     return this.buildCollectionRequest('Lean Units', collection, company);
   }
 
+  /** MasterID added 2026-11-05 — see buildCostCentresRequest's doc comment. */
   buildCurrenciesRequest(company: string): string {
     const collection = `
       <COLLECTION NAME="Lean Currencies" ISINITIALIZE="Yes">
@@ -472,10 +714,20 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>ExpandedSymbol</NATIVEMETHOD>
         <NATIVEMETHOD>DecimalPlaces</NATIVEMETHOD>
         <NATIVEMETHOD>AlterID</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
       </COLLECTION>`;
     return this.buildCollectionRequest('Lean Currencies', collection, company);
   }
 
+  /**
+   * MasterID/ADDRESS.LIST added 2026-11-05 — see buildCostCentresRequest's
+   * doc comment for the audit this was part of. ADDRESS.LIST is a real,
+   * populated field: confirmed live a real Godown ("X Godown") carries a
+   * genuine address ("Plot NO. 50, SEC.34", "GURGAON HARYANA") that this
+   * project was previously dropping entirely. Same shape/reader as
+   * TallyLedger's ADDRESS.LIST (TallyResponseParser.readAddressList,
+   * unmodified).
+   */
   buildGodownsRequest(company: string): string {
     const collection = `
       <COLLECTION NAME="Lean Godowns" ISINITIALIZE="Yes">
@@ -483,20 +735,29 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>Name</NATIVEMETHOD>
         <NATIVEMETHOD>Parent</NATIVEMETHOD>
         <NATIVEMETHOD>AlterID</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
+        <NATIVEMETHOD>ADDRESS.LIST</NATIVEMETHOD>
       </COLLECTION>`;
     return this.buildCollectionRequest('Lean Godowns', collection, company);
   }
 
+  /** MasterID added 2026-11-05 — see buildCostCentresRequest's doc comment. */
   buildCostCategoriesRequest(company: string): string {
     const collection = `
       <COLLECTION NAME="Lean Cost Categories" ISINITIALIZE="Yes">
         <TYPE>CostCategory</TYPE>
         <NATIVEMETHOD>Name</NATIVEMETHOD>
         <NATIVEMETHOD>AlterID</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
       </COLLECTION>`;
     return this.buildCollectionRequest('Lean Cost Categories', collection, company);
   }
 
+  /**
+   * MasterID/NumberingMethod/ISDEEMEDPOSITIVE added 2026-11-05, VERIFIED
+   * live against a real company's 37 real Voucher Types — see
+   * buildCostCentresRequest's doc comment for the audit this was part of.
+   */
   buildVoucherTypesRequest(company: string): string {
     const collection = `
       <COLLECTION NAME="Lean Voucher Types" ISINITIALIZE="Yes">
@@ -504,6 +765,9 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>Name</NATIVEMETHOD>
         <NATIVEMETHOD>Parent</NATIVEMETHOD>
         <NATIVEMETHOD>AlterID</NATIVEMETHOD>
+        <NATIVEMETHOD>MasterID</NATIVEMETHOD>
+        <NATIVEMETHOD>NumberingMethod</NATIVEMETHOD>
+        <NATIVEMETHOD>ISDEEMEDPOSITIVE</NATIVEMETHOD>
       </COLLECTION>`;
     return this.buildCollectionRequest('Lean Voucher Types', collection, company);
   }
@@ -621,8 +885,28 @@ export class EnvelopeBuilder {
         -->
         <FETCH>GSTRegistrationType</FETCH>
         <FETCH>GSTRegistration</FETCH>
+        <!--
+          IsReverseChargeApplicable + the two GSTOvrdn* fields below added
+          2026-11-12 — found via Tally's own official TDL developer
+          reference (GSTOvrdnIsRevChargeAppl on the Voucher object,
+          GSTOvrdnClassification/GSTOvrdnIneligibleITC on Voucher Ledger
+          Entry), then VERIFIED live against a real posted Invoice
+          (AJP/26-27/167, AlterID 776587): ISREVERSECHARGEAPPLICABLE
+          resolves "No" at the voucher level; both GSTOvrdn* fields resolve
+          (empty on that sales voucher) once requested on
+          AllLedgerEntries/AllInventoryEntries via this dotted sub-field
+          syntax — confirmed this is how Tally exposes a per-line GST
+          override/ITC-ineligibility flag that simply does not exist on any
+          master object (see TallyStockGroup's doc comment for the
+          exhaustive master-level search this closes out).
+        -->
+        <FETCH>ISREVERSECHARGEAPPLICABLE</FETCH>
         <FETCH>AllLedgerEntries.List</FETCH>
+        <FETCH>AllLedgerEntries.GSTOvrdnClassification</FETCH>
+        <FETCH>AllLedgerEntries.GSTOvrdnIneligibleITC</FETCH>
         <FETCH>AllInventoryEntries.List</FETCH>
+        <FETCH>AllInventoryEntries.GSTOvrdnClassification</FETCH>
+        <FETCH>AllInventoryEntries.GSTOvrdnIneligibleITC</FETCH>
         <FILTER>VoucherDateRangeFilter</FILTER>
       </COLLECTION>${this.dateRangeFormula(fromDate, toDate)}`;
     return this.buildCollectionRequest('Vouchers In Range', collection, company);

@@ -1,5 +1,5 @@
 import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
-import { Inject, Logger } from '@nestjs/common';
+import { BadRequestException, Inject, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ExtractionType, Prisma } from '@prisma/client';
 import { Job } from 'bullmq';
@@ -7,6 +7,7 @@ import Redis from 'ioredis';
 import { ExtractionConfig, TallyConfig } from '../config/configuration';
 import { PrismaService } from '../database/prisma.service';
 import { TallyTunnelGateway } from '../gateway/tally-tunnel.gateway';
+import { GroupHierarchyResolver } from '../mapping/group-hierarchy.resolver';
 import { NotificationsService } from '../notifications/notifications.service';
 import { REDIS_CLIENT } from '../redis/redis.module';
 import { MasterExtractionService } from '../tally/extraction/master-extraction.service';
@@ -14,7 +15,12 @@ import { TransactionExtractionService } from '../tally/extraction/transaction-ex
 import { TallyDiagnosticsService } from '../tally/tally-diagnostics.service';
 import { dispatchExtraction } from '../tally/extraction-dispatch';
 import { estimateVouchersTimeoutMs } from '../tally/voucher-timeout-estimate';
-import { ExtractableType, toTunnelAction } from './extraction-action.map';
+import {
+  DerivedLedgerType,
+  ExtractableType,
+  isDerivedLedgerType,
+  toTunnelAction,
+} from './extraction-action.map';
 import { ExtractionJobData } from './extraction-job-data.interface';
 import {
   BATCH_TIMEOUT_FIXED_MARGIN_MS,
@@ -205,6 +211,22 @@ export class ExtractionsProcessor extends WorkerHost {
   }
 
   private async dispatch(data: ExtractionJobData): Promise<unknown> {
+    // DERIVED types (CUSTOMER/VENDOR) branch off before toTunnelAction is
+    // ever called — they have no TunnelAction at all (see
+    // isDerivedLedgerType's doc comment: the Ledgers+Groups cross-reference
+    // happens here on the backend, not on a remote connector agent).
+    if (isDerivedLedgerType(data.type)) {
+      if (data.mode === 'agent') {
+        throw new BadRequestException(
+          `${data.type} is derived from Ledgers+Groups (filtered or enriched, see ` +
+            'dispatchDerivedLedgers), computed on this backend — not yet supported for ' +
+            'agent-mediated/org-scoped extraction. Use the local Tally Direct endpoint ' +
+            '(POST /tally/jobs) instead.',
+        );
+      }
+      return this.dispatchDerivedLedgers(data.type, data.payload, data.extractionJobId);
+    }
+
     const action = toTunnelAction(data.type);
     if (data.mode === 'agent') {
       // extractionJobId is the same across every BullMQ retry of this job —
@@ -243,6 +265,58 @@ export class ExtractionsProcessor extends WorkerHost {
       undefined,
       data.extractionJobId,
     );
+  }
+
+  /** The exact STANDARD_TALLY_GROUPS name GroupHierarchyResolver.
+   *  resolveToStandardGroup resolves a ledger's parent chain to — same
+   *  values CustomerMapper/VendorMapper filter by (see those classes'
+   *  toCustomerRows/toVendorRows doc comments). COA has no entry — it
+   *  doesn't filter, see dispatchDerivedLedgers' doc comment. */
+  private static readonly STANDARD_GROUP_BY_TYPE: Partial<Record<DerivedLedgerType, string>> = {
+    [ExtractionType.CUSTOMER]: 'Sundry Debtors',
+    [ExtractionType.VENDOR]: 'Sundry Creditors',
+  };
+
+  /**
+   * COA/CUSTOMER/VENDOR — fetches Groups then Ledgers directly
+   * (SEQUENTIALLY, not Promise.all: Tally serves one request at a time, see
+   * full-sync.constants.ts's fullSyncLockKey doc comment for the wedging
+   * this avoids), builds a GroupHierarchyResolver, then:
+   *   - COA: returns EVERY ledger, unfiltered. `under` is already
+   *     populated by getLedgers itself (added 2026-11-13 — it now does its
+   *     own internal Groups fetch for exactly this), so no extra
+   *     enrichment is needed here anymore.
+   *   - CUSTOMER/VENDOR: filters to ledgers whose parent resolves to Sundry
+   *     Debtors/Sundry Creditors, unmodified otherwise.
+   * Deliberately NOT reshaped into any Zoho column scheme either way — see
+   * isDerivedLedgerType's doc comment: this project's "Customer"/"Vendor"/
+   * "COA" are just "Ledgers, filtered or enriched," same raw-field
+   * philosophy as every other Tally Direct function. `externalJobId`
+   * threads through to getLedgers so this job's own row (not a second,
+   * invisible one) shows live "batch N/M" progress — same reasoning as the
+   * plain 'ledgers' dispatch case below.
+   */
+  private async dispatchDerivedLedgers(
+    type: DerivedLedgerType,
+    payload: Record<string, unknown>,
+    externalJobId: string,
+  ): Promise<unknown> {
+    const company = payload.company as string | undefined;
+    const groups = await this.masters.getGroups(company);
+    const ledgers = await this.masters.getLedgers(
+      company,
+      payload.fromDate as string | undefined,
+      payload.toDate as string | undefined,
+      undefined,
+      externalJobId,
+    );
+
+    if (type === ExtractionType.COA) {
+      return ledgers;
+    }
+    const resolver = new GroupHierarchyResolver(groups);
+    const standardGroup = ExtractionsProcessor.STANDARD_GROUP_BY_TYPE[type];
+    return ledgers.filter((l) => resolver.resolveToStandardGroup(l.parent) === standardGroup);
   }
 
   /**

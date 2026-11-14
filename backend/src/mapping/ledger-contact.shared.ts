@@ -1,3 +1,5 @@
+import { TallyLedger } from '../tally/interfaces/tally.interfaces';
+
 /**
  * Small helpers shared by CustomerMapper and VendorMapper — both derive from
  * the same enriched Ledger fetch and need the same two conversions.
@@ -103,4 +105,36 @@ export function splitBillingAddress(address: string | null): { line1: string; li
   if (!address) return { line1: '', line2: '' };
   const [line1, ...rest] = address.split('\n');
   return { line1: line1 ?? '', line2: rest.join(', ') };
+}
+
+/** Tally's own "Yes"/"No" display convention for a boolean field, blank
+ *  (not "No") when the field itself was never fetched/absent — added
+ *  2026-11-11 for the new TDS/TCS/cost-centre boolean columns shared by
+ *  CustomerMapper/VendorMapper. */
+export function formatYesNo(value: boolean | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  return value ? 'Yes' : 'No';
+}
+
+/**
+ * TallyLedger.additionalAddresses (LEDMULTIADDRESSLIST.LIST — Tally's "Set/
+ * alter multiple mailing details" feature) flattened into one Zoho cell —
+ * added 2026-11-11. Each entry's own addressName (e.g. "BRANCH OFFICE:-")
+ * prefixes its address, multiple entries joined with "; " — the same
+ * "flatten a Tally list into one readable cell" convention already used for
+ * splitBillingAddress's Street2 (", "-joined) and ledger.mapper.ts's GST
+ * Rate Breakdown.
+ */
+export function formatAdditionalAddresses(
+  addresses: { addressName: string | null; address: string | null }[] | undefined,
+): string {
+  if (!addresses || addresses.length === 0) return '';
+  return addresses
+    .map((a) => {
+      const name = a.addressName?.trim();
+      const text = a.address?.replace(/\n/g, ', ') ?? '';
+      return name ? `${name}: ${text}` : text;
+    })
+    .filter((s) => s !== '')
+    .join('; ');
 }

@@ -10,6 +10,7 @@ import {
   TallyCurrency,
   TallyGodown,
   TallyGroup,
+  TallyGstRateDetail,
   TallyLedger,
   TallyStockCategory,
   TallyStockGroup,
@@ -130,9 +131,117 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
       ExtractionType.LEDGERS,
       resolved,
       { company: resolved, fromDate: fromDate ?? null, toDate: toDate ?? null },
-      (job) => this.fetchLedgersBatched(resolved, fromDate, toDate, signal, job),
+      async (job) => {
+        const ledgers = await this.fetchLedgersBatched(resolved, fromDate, toDate, signal, job);
+        return this.enrichLedgersWithUnder(ledgers, resolved, signal);
+      },
       externalJobId,
     );
+  }
+
+  /**
+   * `under` (the ledger's own Group's parent, e.g. "Indirect Expenses" for
+   * a ledger Under "Office Exp") — named after Tally's own "Under" display
+   * (not "grandparent"), per explicit request. Same technique as getGroups'
+   * under/getStockGroups' grandparent: a single Ledger's own TDL response
+   * has no way to look up its Group's parent, so this needs a one-off
+   * Groups fetch to build the name->parent map. Added 2026-11-13, VERIFIED
+   * live against "10502 WH 20amp Skt Petra" (MasterID 39702, Under "Office
+   * Exp" which itself is Under "Indirect Expenses") — previously only the
+   * COA dispatch path (ExtractionsProcessor.dispatchDerivedLedgers) computed
+   * this; the plain Ledgers extraction left TallyLedger.under undefined for
+   * every row, which is exactly the gap a user screenshot flagged (Tally's
+   * own "Under: Office Exp (Indirect Expenses)" second line missing from
+   * the extracted data).
+   *
+   * Best-effort, same pattern as fetchGstRateSetupReport: a Groups fetch
+   * failure degrades to the ledgers unmodified (`under` stays undefined on
+   * every row, the SAME behavior this project had before this enrichment
+   * existed) rather than failing the whole getLedgers call over an
+   * enrichment that isn't load-bearing.
+   */
+  private async enrichLedgersWithUnder(
+    ledgers: TallyLedger[],
+    company: string,
+    signal?: AbortSignal,
+  ): Promise<TallyLedger[]> {
+    try {
+      const groupsXml = this.builder.buildGroupsRequest(company);
+      const groupsRaw = await this.connector.post(groupsXml, { signal, retries: 0 });
+      const groups = this.parser.mapGroups(groupsRaw);
+      const parentByName = new Map(groups.map((g) => [g.name, g.parent]));
+      // `under` is spread in right after name/parent (NOT appended at the
+      // end via `...l, under`) — added 2026-11-14 after a user report that
+      // the column was effectively invisible/"missing" buried as the very
+      // last of 60 columns on a real Ledgers export; keeping it next to
+      // `parent` (the column it directly explains — Tally's own "Under:
+      // X (Y)" display keeps them adjacent too) is what the dynamic Excel
+      // header actually reflects, since column order there is just this
+      // object's own key insertion order.
+      return ledgers.map((l) => {
+        const { name, parent, ...rest } = l;
+        return {
+          name,
+          parent,
+          under: parent ? (parentByName.get(parent) ?? null) : null,
+          ...rest,
+        };
+      });
+    } catch (err) {
+      this.logger.warn(
+        `Could not fetch Groups to compute Under for LEDGERS for "${company}" (continuing ` +
+          `without it — every other ledger field is unaffected): ${String(err)}`,
+      );
+      return ledgers;
+    }
+  }
+
+  /**
+   * "Company-dominant" GST classification — added 2026-11-14 after a live
+   * investigation (real Group "Advance for Land-CP3", MasterID 15622)
+   * proved Tally's own Group Alteration screen shows "Taxability Type:
+   * Taxable / IGST Rate: 18%" for a Group with NO own classification
+   * (SRCOFGSTDETAILS "As per Company/Group") via a row explicitly labeled
+   * "Nature of Transaction: System Inferred" — confirming this is NOT a
+   * stored field at all (a full wildcard dump of this exact Group's every
+   * native field showed TAXABILITY empty and GSTRATE 0 on every duty head;
+   * the Company master's own full wildcard dump has no GST field either),
+   * but a live UI computation Tally performs with no TDL export mechanism.
+   *
+   * This approximates that inference using data this project ALREADY
+   * fetches and trusts (the "GST Rate Setup" report, the same one backing
+   * TallyStockGroup/TallyStockItem's `effectiveGstRate`): the single most
+   * common (Taxability, Rate) pair across every one of this company's real
+   * Stock Item/Group GST classifications. VERIFIED this matches live: this
+   * company's dominant classification is Taxable/18%, exactly what Tally's
+   * own "System Inferred" row showed for the test Group.
+   *
+   * Deliberately NOT named/treated as this Group's own `gstRate` —
+   * `TallyGroup.companyDominantGstRate`'s doc comment explains why it's a
+   * separate, clearly-labeled field instead: it's a company-wide aggregate,
+   * not verified per-Group, and would be actively misleading (not just
+   * blank) applied to a Group with no real GST relevance at all (e.g.
+   * "Bank Accounts", "Capital Account").
+   */
+  private computeDominantGstClassification(
+    resolvedGst: Map<string, { taxability: string | null; rate: number | null; hsnCode: string | null }>,
+  ): { taxability: string | null; rate: number | null } {
+    const counts = new Map<string, { taxability: string | null; rate: number | null; count: number }>();
+    for (const entry of resolvedGst.values()) {
+      if (entry.taxability === null && entry.rate === null) continue;
+      const key = `${entry.taxability ?? ''}|${entry.rate ?? ''}`;
+      const existing = counts.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        counts.set(key, { taxability: entry.taxability, rate: entry.rate, count: 1 });
+      }
+    }
+    let best: { taxability: string | null; rate: number | null; count: number } | null = null;
+    for (const candidate of counts.values()) {
+      if (!best || candidate.count > best.count) best = candidate;
+    }
+    return best ? { taxability: best.taxability, rate: best.rate } : { taxability: null, rate: null };
   }
 
   async getGroups(company?: string): Promise<TallyGroup[]> {
@@ -140,7 +249,42 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
     return this.runExtraction(ExtractionType.GROUPS, resolved, { company: resolved }, async () => {
       const xml = this.builder.buildGroupsRequest(resolved);
       const raw = await this.connector.post(xml);
-      return this.parser.mapGroups(raw);
+      const groups = this.parser.mapGroups(raw);
+      // `under` (this Group's own parent's parent, e.g. "Current Assets"
+      // for "Advance for Land-CP3") — named after Tally's own "Under"
+      // display (not "grandparent"), per explicit request. A single
+      // Group's own TDL response has no way to look up another Group's
+      // parent, so this needs the full fetch's own name->parent map, built
+      // here rather than reusing GroupHierarchyResolver (a src/mapping/
+      // concern — this method stays a pure raw-extraction one, no
+      // Zoho-mapping import).
+      const parentByName = new Map(groups.map((g) => [g.name, g.parent]));
+      // See computeDominantGstClassification's doc comment — same report
+      // fetch getStockGroups/getStockItems already use.
+      const resolvedGst = await this.fetchGstRateSetupReport(resolved);
+      const dominant = this.computeDominantGstClassification(resolvedGst);
+      const dominantHalf = dominant.rate !== null ? dominant.rate / 2 : null;
+      // Spread in right after name/parent, not appended at the end — see
+      // enrichLedgersWithUnder's matching 2026-11-14 doc comment for why
+      // (buried-at-the-end columns read as "missing" to a user scanning
+      // left to right). companyDominant* fields are inserted right after
+      // this Group's own cgstRate/sgstRate/igstRate (immediately before
+      // currencyCode) for direct side-by-side comparison.
+      return groups.map((g) => {
+        const { name, parent, currencyCode, ...beforeCurrency } = g;
+        return {
+          name,
+          parent,
+          under: parent ? (parentByName.get(parent) ?? null) : null,
+          ...beforeCurrency,
+          companyDominantGstTaxability: dominant.taxability,
+          companyDominantGstRate: dominant.rate,
+          companyDominantCgstRate: dominantHalf,
+          companyDominantSgstRate: dominantHalf,
+          companyDominantIgstRate: dominant.rate,
+          currencyCode,
+        };
+      });
     });
   }
 
@@ -176,9 +320,146 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
       async () => {
         const xml = this.builder.buildStockGroupsRequest(resolved);
         const raw = await this.connector.post(xml);
-        return this.parser.mapStockGroups(raw);
+        const groups = this.parser.mapStockGroups(raw);
+        const resolvedGst = await this.fetchGstRateSetupReport(resolved);
+        // grandparent (this Stock Group's own parent's parent, e.g. "3M" for
+        // "Buffing Pad(SG)") — same technique as getGroups' grandparent: a
+        // single Stock Group's own TDL response has no way to look up
+        // another Stock Group's parent, so this needs the full fetch's own
+        // name->parent map, built here.
+        const byName = new Map(groups.map((g) => [g.name, g]));
+        const parentByName = new Map(groups.map((g) => [g.name, g.parent]));
+        return groups.map((g) => {
+          // See TallyStockGroup.effectiveGstRateDetails' doc comment: prefers
+          // the first ancestor's own REAL gstRateDetails; only derives a
+          // synthetic CGST/SGST/IGST split (Cess deliberately omitted) from
+          // the report's single combined rate once the chain is exhausted.
+          const effectiveGstRateDetails =
+            this.resolveUpStockGroupChain<TallyGstRateDetail[]>(
+              g.name,
+              byName,
+              (group) => (group.gstRateDetails.length > 0 ? group.gstRateDetails : null),
+              (name) => {
+                const rate = resolvedGst.get(name)?.rate ?? null;
+                if (rate === null) return null;
+                const half = rate / 2;
+                return [
+                  { dutyHead: 'CGST', rate: half },
+                  { dutyHead: 'SGST/UTGST', rate: half },
+                  { dutyHead: 'IGST', rate },
+                ];
+              },
+            ) ?? [];
+          // See TallyStockGroup.effectiveCgstRate's doc comment — the same
+          // breakdown above, pulled into its own flat columns so a raw
+          // Excel download shows readable "CGST Rate"/"SGST/UTGST Rate"/
+          // "IGST Rate" values instead of one cell of stringified JSON.
+          const rateByDutyHead = (dutyHead: string) =>
+            effectiveGstRateDetails.find((d) => d.dutyHead === dutyHead)?.rate ?? null;
+          // See TallyStockGroup.effectiveCessRate's doc comment — same
+          // flattening, for the duty head CGST/SGST/IGST deliberately don't
+          // cover.
+          const valuationTypeByDutyHead = (dutyHead: string) =>
+            effectiveGstRateDetails.find((d) => d.dutyHead === dutyHead)?.valuationType ?? null;
+          return {
+            ...g,
+            effectiveGstTaxability: this.resolveUpStockGroupChain(
+              g.name,
+              byName,
+              (group) => group.gstTaxability,
+              (name) => resolvedGst.get(name)?.taxability ?? null,
+            ),
+            effectiveGstRate: this.resolveUpStockGroupChain(
+              g.name,
+              byName,
+              (group) => group.gstRate,
+              (name) => resolvedGst.get(name)?.rate ?? null,
+            ),
+            effectiveHsnCode: this.resolveUpStockGroupChain(
+              g.name,
+              byName,
+              (group) => group.hsnCode,
+              (name) => resolvedGst.get(name)?.hsnCode ?? null,
+            ),
+            effectiveGstRateDetails,
+            effectiveCgstRate: rateByDutyHead('CGST'),
+            effectiveSgstRate: rateByDutyHead('SGST/UTGST'),
+            effectiveIgstRate: rateByDutyHead('IGST'),
+            effectiveCessRate: rateByDutyHead('Cess'),
+            effectiveCessValuationType: valuationTypeByDutyHead('Cess'),
+            grandparent: g.parent ? (parentByName.get(g.parent) ?? null) : null,
+          };
+        });
       },
     );
+  }
+
+  /**
+   * Walks UP a Stock Group's parent chain (this group, then its parent, then
+   * its parent's parent, ...) looking for the first ancestor that resolves a
+   * value — either that ancestor's OWN explicit field, or that SAME
+   * ancestor's entry in the "GST Rate Setup" report. Added 2026-11-12 after
+   * a live-verified gap: the single-level check this replaced
+   * (`g.gstTaxability ?? resolvedGst.get(g.name)?.taxability`) only ever
+   * looked at the Stock Group itself, so a Stock Group buried several levels
+   * deep (e.g. "Buffing Pad(SG)" -> "Saint Gobin" -> "3M") stayed
+   * unresolved even though Tally's own "Under" display clearly shows a
+   * cascaded value for it (Taxable/18%) — because the report only covers
+   * 1330 of this company's ~5492 real Stock Item/Group masters (VERIFIED
+   * live: an opaque Tally-internal scoping this project found no TDL control
+   * over, not a bug), and "Saint Gobin" specifically isn't one of them, but
+   * its own parent "3M" IS. Confirmed live: "3M" itself also fully inherits
+   * (own gstTaxability null) yet resolves via the report to Taxable/18% —
+   * proving the report's resolution for ONE node is exactly what an
+   * ancestor further down the chain should inherit, the same way Tally's UI
+   * cascades it.
+   */
+  private resolveUpStockGroupChain<T>(
+    startName: string,
+    byName: Map<string, TallyStockGroup>,
+    ownValue: (group: TallyStockGroup) => T | null | undefined,
+    reportValue: (name: string) => T | null,
+  ): T | null {
+    let current: string | null = startName;
+    const seen = new Set<string>();
+    while (current && !seen.has(current)) {
+      seen.add(current);
+      const group = byName.get(current);
+      const own = group ? (ownValue(group) ?? null) : null;
+      if (own !== null) return own;
+      const fromReport = reportValue(current);
+      if (fromReport !== null) return fromReport;
+      current = group?.parent ?? null;
+    }
+    return null;
+  }
+
+  /**
+   * Best-effort fetch of the "GST Rate Setup" report — see
+   * TallyResponseParser.mapGstRateSetupReport's doc comment for what this
+   * is and why getStockGroups needs it (Tally's own RESOLVED/cascaded GST
+   * classification for a Stock Group that inherits rather than overrides).
+   * Never throws: a company whose Tally version/config doesn't expose this
+   * report (or a transient failure) degrades to "no resolved backfill,
+   * just the raw own-classification fields" — the SAME behavior this
+   * project had before this report was discovered — rather than failing
+   * the whole getStockGroups call over an enrichment that's explicitly
+   * best-effort, not load-bearing.
+   */
+  private async fetchGstRateSetupReport(
+    company: string,
+  ): Promise<Map<string, { taxability: string | null; rate: number | null; hsnCode: string | null }>> {
+    try {
+      const xml = this.builder.buildReportRequest({ reportName: 'GST Rate Setup', company });
+      const raw = await this.connector.post(xml, { retries: 0 });
+      return this.parser.mapGstRateSetupReport(raw);
+    } catch (err) {
+      this.logger.warn(
+        `Could not fetch the "GST Rate Setup" report for "${company}" (continuing without the ` +
+          `resolved-GST backfill — Stock Groups' own raw classification is unaffected): ${String(err)}`,
+      );
+      return new Map();
+    }
   }
 
   async getStockCategories(company?: string): Promise<TallyStockCategory[]> {
@@ -299,7 +580,36 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
       ExtractionType.STOCK_ITEMS,
       resolved,
       { company: resolved, fromDate: fromDate ?? null, toDate: toDate ?? null },
-      (job) => this.fetchStockItemsBatched(resolved, fromDate, toDate, signal, job),
+      async (job) => {
+        const items = await this.fetchStockItemsBatched(resolved, fromDate, toDate, signal, job);
+        // One report fetch for the whole call regardless of how many
+        // AlterID batches fetchStockItemsBatched needed — see
+        // TallyStockItem.effectiveGstTaxability's doc comment and
+        // getStockGroups' identical use of this same report/method.
+        const resolvedGst = await this.fetchGstRateSetupReport(resolved);
+        return items.map((item) => {
+          const effectiveGstRate = item.gstRate ?? resolvedGst.get(item.name)?.rate ?? null;
+          // CGST/SGST/IGST backfill — TallyStockItem.effectiveCgstRate's doc
+          // comment: the parser already flattens the item's OWN
+          // gstRateDetails into these three columns; an item that inherits
+          // its rate (no gstRateDetails of its own, only a resolved
+          // effectiveGstRate from the report) still deserves a sensible
+          // split rather than three blank columns — same CGST+SGST=IGST
+          // legal-equivalence this interface's gstRate doc comment already
+          // relies on, same half-rate derivation already proven live for
+          // TallyStockGroup (getStockGroups' resolveUpStockGroupChain).
+          const halfRate = effectiveGstRate !== null ? effectiveGstRate / 2 : null;
+          return {
+            ...item,
+            effectiveGstTaxability: item.gstTaxability ?? resolvedGst.get(item.name)?.taxability ?? null,
+            effectiveGstRate,
+            effectiveHsnCode: item.hsnCode ?? resolvedGst.get(item.name)?.hsnCode ?? null,
+            effectiveCgstRate: item.effectiveCgstRate ?? halfRate,
+            effectiveSgstRate: item.effectiveSgstRate ?? halfRate,
+            effectiveIgstRate: item.effectiveIgstRate ?? effectiveGstRate,
+          };
+        });
+      },
       externalJobId,
     );
   }

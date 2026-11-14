@@ -8,6 +8,14 @@ describe('dispatchExtraction', () => {
         getLedgers: jest.fn().mockResolvedValue(['ledgers']),
         getStockItems: jest.fn().mockResolvedValue(['stockItems']),
         getGroups: jest.fn().mockResolvedValue(['groups']),
+        getCostCentres: jest.fn().mockResolvedValue(['costCentres']),
+        getStockGroups: jest.fn().mockResolvedValue(['stockGroups']),
+        getStockCategories: jest.fn().mockResolvedValue(['stockCategories']),
+        getUnits: jest.fn().mockResolvedValue(['units']),
+        getCurrencies: jest.fn().mockResolvedValue(['currencies']),
+        getGodowns: jest.fn().mockResolvedValue(['godowns']),
+        getCostCategories: jest.fn().mockResolvedValue(['costCategories']),
+        getVoucherTypes: jest.fn().mockResolvedValue(['voucherTypes']),
       },
       transactions: {
         getVouchers: jest.fn().mockResolvedValue(['vouchers']),
@@ -71,6 +79,23 @@ describe('dispatchExtraction', () => {
     const services = makeServices();
     await dispatchExtraction('groups', { company: 'ABC Ltd' }, services as any);
     expect(services.masters.getGroups).toHaveBeenCalledWith('ABC Ltd');
+  });
+
+  // Added 2026-11-04 — the remaining standard master types, now dispatchable
+  // as individual queued jobs (TallyDirectPanel) instead of only reachable
+  // via the direct, blocking GET /tally/* routes.
+  it.each([
+    ['stockGroups', 'getStockGroups'],
+    ['stockCategories', 'getStockCategories'],
+    ['units', 'getUnits'],
+    ['currencies', 'getCurrencies'],
+    ['godowns', 'getGodowns'],
+    ['costCategories', 'getCostCategories'],
+    ['voucherTypes', 'getVoucherTypes'],
+  ] as const)('routes "%s" with company pulled off the payload', async (action, method) => {
+    const services = makeServices();
+    await dispatchExtraction(action, { company: 'ABC Ltd' }, services as any);
+    expect(services.masters[method]).toHaveBeenCalledWith('ABC Ltd');
   });
 
   it('routes "vouchers" with the whole payload as the DTO', async () => {

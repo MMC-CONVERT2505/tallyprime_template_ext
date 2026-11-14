@@ -18,6 +18,25 @@ export function escapeXml(value: string): string {
 }
 
 /**
+ * Inverse of escapeXml, plus numeric character references. For the rare case
+ * a parser needs to read text straight out of a raw XML string via regex
+ * (bypassing fast-xml-parser, which would otherwise have decoded this
+ * automatically) — see TallyResponseParser.mapGstRateSetupReport, whose
+ * report groups rows in a way a tree parser's flattened per-tag arrays can't
+ * represent, forcing a direct scan of the raw string instead.
+ */
+export function unescapeXml(value: string): string {
+  return value
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/**
  * Repair NON-standard escaping in Tally RESPONSES before handing them to a
  * strict XML parser. Older Tally builds emit bare `&` inside narrations/names
  * (e.g. "R&D", "Tom & Jerry") without encoding it, which is not well-formed XML
@@ -176,13 +195,24 @@ export function parseTallyForeignAmount(value: unknown): TallyForeignAmount {
 
 /**
  * Tally prefixes references to certain built-in top-level objects (e.g. the
- * "Primary" group) with a literal, non-standard marker that looks like an XML
- * numeric character reference but is actually sent as raw text — Tally itself
- * never encodes it, so it is NOT decoded by the XML parser. Observed as
- * `&#4; Primary` in a stock item / ledger PARENT field; strip it so callers
- * see the clean name Tally's own UI shows, not this internal rendering artifact.
+ * "Primary" group) with a marker that's a genuine XML numeric character
+ * reference (`&#4;`, U+0004) in Tally's raw response — e.g. `&#4; Primary`
+ * in a stock item/ledger PARENT field. Strip it so callers see the clean
+ * name Tally's own UI shows, not this internal rendering artifact.
+ *
+ * Matches BOTH forms: the raw undecoded text `&#4;` (what every call site
+ * saw before 2026-11-10, when the shared XMLParser had `htmlEntities: false`
+ * — fast-xml-parser's default — so numeric character references were never
+ * decoded at all) and the actual decoded control character (now that
+ * `htmlEntities: true` is enabled — see response.parser.ts's parser config
+ * doc comment for why: a company whose Tally raw XML contains a genuinely
+ * literal `&#13;&#10;`-style CRLF inside a group name, e.g. real data
+ * confirmed live, "Miscellaneous Expenses\r\n" — was being left as that
+ * exact undecoded garbage text in every PARENT/Under field derived from it,
+ * instead of what enabling proper entity decoding plus this function's own
+ * existing `.trim()` now correctly produces: "Miscellaneous Expenses").
  */
-const TALLY_LEVEL_MARKER = /^&#\d+;\s*/;
+const TALLY_LEVEL_MARKER = /^(?:&#\d+;|[\u0000-\u001f])\s*/;
 
 /**
  * Read a value that Tally may deliver either as text or as `{ '#text': '...' }`

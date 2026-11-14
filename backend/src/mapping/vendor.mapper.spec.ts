@@ -122,4 +122,108 @@ describe('VendorMapper', () => {
     expect(row.Website).toBe('');
     expect(row['Conact Display Name']).toBe('');
   });
+
+  // Columns below added 2026-11-11 — see TallyLedger's corresponding fields'
+  // doc comments for the live-verification evidence. VERIFIED here against
+  // the real ledger "3C SALES & SERVICE PRIVATE LIMITED" (MasterID 2566).
+  it('maps Master ID/Transaction Type/IFSC Code/Account Holder Name (real vendor "3C SALES & SERVICE PRIVATE LIMITED", MasterID 2566)', () => {
+    const [row] = mapper.toVendorRows([
+      {
+        ...baseLedger,
+        name: '3C SALES & SERVICE PRIVATE LIMITED',
+        masterId: 2566,
+        transactionType: 'Inter Bank Transfer',
+        ifscCode: 'ICIC0001146',
+        accountHolderName: '3C SALES & SERVICE PRIVATE LIMITED',
+        bankName: 'ICICI Bank (India)',
+        bankAccountNumber: '114605001857',
+      },
+    ]);
+    expect(row['Master ID']).toBe(2566);
+    expect(row['Transaction Type']).toBe('Inter Bank Transfer');
+    expect(row['IFSC Code']).toBe('ICIC0001146');
+    expect(row['Account Holder Name']).toBe('3C SALES & SERVICE PRIVATE LIMITED');
+    expect(row['Bank Name']).toBe('ICICI Bank (India)');
+  });
+
+  it('formats TDS/TCS/cost-centre booleans as Tally\'s own Yes/No text, blank when never fetched', () => {
+    const [withFlags] = mapper.toVendorRows([
+      {
+        ...baseLedger,
+        isTdsApplicable: true,
+        tdsDeducteeType: 'Individual/HUF - Resident',
+        tdsSpecialRate: 5,
+        deductTdsInSameVoucher: true,
+        isTcsApplicable: false,
+        applyCostCentres: true,
+      },
+    ]);
+    expect(withFlags['Is TDS Deductible']).toBe('Yes');
+    expect(withFlags['TDS Deductee Type']).toBe('Individual/HUF - Resident');
+    expect(withFlags['TDS Special Rate']).toBe(5);
+    expect(withFlags['Deduct TDS in Same Voucher']).toBe('Yes');
+    expect(withFlags['Is TCS Applicable']).toBe('No');
+    expect(withFlags['Apply Cost Centres for Ledgers']).toBe('Yes');
+    // A genuine non-zero override also lands in Zoho's own real "TDS
+    // Percentage" column — see this field's own doc comment.
+    expect(withFlags['TDS Percentage']).toBe(5);
+
+    const [withoutFlags] = mapper.toVendorRows([baseLedger]);
+    expect(withoutFlags['Is TDS Deductible']).toBe('');
+    expect(withoutFlags['Is TCS Applicable']).toBe('');
+    expect(withoutFlags['Apply Cost Centres for Ledgers']).toBe('');
+  });
+
+  // Added 2026-11-12 — see customer.mapper.spec.ts's identical test for the
+  // full live-verification evidence (0 genuine overrides across all 8,195
+  // real ledgers on this company).
+  it('writes TDS Percentage only for a genuine non-zero tdsSpecialRate override, leaving it blank for the ubiquitous 0', () => {
+    const [zero] = mapper.toVendorRows([{ ...baseLedger, tdsSpecialRate: 0 }]);
+    expect(zero['TDS Percentage']).toBe('');
+  });
+
+  it('maps MSME fields and flattens Additional Addresses into one readable cell (real values: MasterID 39271 / 27072)', () => {
+    const [row] = mapper.toVendorRows([
+      {
+        ...baseLedger,
+        msmeEnterpriseType: 'Micro',
+        msmeUdyamRegistrationNumber: 'UDYAM-HR-05-0023635',
+        msmeActivityType: 'Manufacturing',
+        additionalAddresses: [
+          { addressName: 'BRANCH OFFICE:-', address: 'Garhi Road, Village Basai\nGurgaon' },
+          { addressName: 'U.P Bo', address: 'Vijay Roadways Compound' },
+        ],
+      },
+    ]);
+    expect(row['MSME Enterprise Type']).toBe('Micro');
+    expect(row['UDYAM Registration Number']).toBe('UDYAM-HR-05-0023635');
+    expect(row['MSME Activity Type']).toBe('Manufacturing');
+    expect(row['Additional Addresses']).toBe(
+      'BRANCH OFFICE:-: Garhi Road, Village Basai, Gurgaon; U.P Bo: Vijay Roadways Compound',
+    );
+  });
+
+  it('leaves Additional Addresses blank (not a stray "; ") when the ledger has none', () => {
+    const [row] = mapper.toVendorRows([baseLedger]);
+    expect(row['Additional Addresses']).toBe('');
+  });
+
+  it('maps Fax/CC Email/Default WhatsApp No/Tally Notes, distinct from the existing Notes column (ledger.description)', () => {
+    const [row] = mapper.toVendorRows([
+      {
+        ...baseLedger,
+        description: 'Preferred hardware supplier',
+        fax: '91-413-2279403',
+        emailCc: 'ashutosh.Sharma@awfis.com',
+        defaultWhatsAppContactLabel: 'Primary Mobile No.',
+        notes: 'New Property-Plot CP-3',
+      },
+    ]);
+    expect(row.Fax).toBe('91-413-2279403');
+    expect(row['CC Email']).toBe('ashutosh.Sharma@awfis.com');
+    expect(row['Default WhatsApp No']).toBe('Primary Mobile No.');
+    expect(row['Tally Notes']).toBe('New Property-Plot CP-3');
+    // The pre-existing Notes column (ledger.description) is untouched.
+    expect(row.Notes).toBe('Preferred hardware supplier');
+  });
 });

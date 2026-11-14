@@ -20,8 +20,26 @@ import {
  */
 
 export const SAMPLE_GROUPS: TallyGroup[] = [
-  { name: 'Office Expenses', parent: 'Indirect Expenses', alterId: 1 },
-  { name: 'Current Bank Accounts', parent: 'Bank Accounts', alterId: 2 },
+  {
+    name: 'Office Expenses',
+    parent: 'Indirect Expenses',
+    alterId: 1,
+    masterId: 101,
+    gstRate: null,
+    gstTaxability: null,
+    itcIneligible: null,
+    gstRateDetails: [],
+  },
+  {
+    name: 'Current Bank Accounts',
+    parent: 'Bank Accounts',
+    alterId: 2,
+    masterId: 102,
+    gstRate: null,
+    gstTaxability: null,
+    itcIneligible: null,
+    gstRateDetails: [],
+  },
 ];
 
 export const SAMPLE_LEDGERS: TallyLedger[] = [
@@ -226,9 +244,9 @@ export const SAMPLE_STOCK_ITEMS: TallyStockItem[] = [
 ];
 
 export const SAMPLE_COST_CENTRES: TallyCostCentre[] = [
-  { name: 'Mumbai Branch', parent: 'Primary', alterId: 301 },
-  { name: 'Bangalore Branch', parent: 'Primary', alterId: 302 },
-  { name: 'Admin', parent: 'Primary', alterId: 303 },
+  { name: 'Mumbai Branch', parent: 'Primary', alterId: 301, masterId: 501, category: 'Primary Cost Category' },
+  { name: 'Bangalore Branch', parent: 'Primary', alterId: 302, masterId: 502, category: 'Primary Cost Category' },
+  { name: 'Admin', parent: 'Primary', alterId: 303, masterId: 503, category: 'Primary Cost Category' },
 ];
 
 export const SAMPLE_SALES_VOUCHER: TallyVoucher = {

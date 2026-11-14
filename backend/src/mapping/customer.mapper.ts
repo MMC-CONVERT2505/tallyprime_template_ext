@@ -1,6 +1,8 @@
 import { TallyLedger } from '../tally/interfaces/tally.interfaces';
 import { GroupHierarchyResolver } from './group-hierarchy.resolver';
 import {
+  formatAdditionalAddresses,
+  formatYesNo,
   resolveGstTreatment,
   resolveOpeningBalanceMagnitude,
   resolvePaymentTerms,
@@ -69,6 +71,91 @@ export interface ZohoCustomerRow {
   Website: string;
   'Credit Limit': number | '';
   'Conact Display Name': string;
+  /**
+   * Everything below added 2026-11-11 — review-only columns appended past
+   * Zoho's own real Customer.xlsx template header row (same mechanism as
+   * ledger.mapper.ts's COA additions), requested against real Sundry
+   * Debtor/Creditor ledger screenshots. See TallyLedger's corresponding
+   * fields (same names) for the full live-verification evidence; see
+   * EnvelopeBuilder.buildLedgersRequest's doc comment for the TDL
+   * investigation behind each one. Two requested fields are NOT present
+   * here: "Company Bank" (confirmed UI chrome, not a real data field — an
+   * empty-dropdown placeholder reading "End of List") and "Buyer/Lessee
+   * Type" (searched exhaustively across two real ledgers with TCS actually
+   * configured, no matching field found anywhere in Tally's full native
+   * field set for either).
+   */
+  'Master ID': number | '';
+  Fax: string;
+  'CC Email': string;
+  'Default WhatsApp No': string;
+  'Additional Addresses': string;
+  'Is TDS Deductible': string;
+  'TDS Deductee Type': string;
+  'TDS Special Rate': number | '';
+  'Deduct TDS in Same Voucher': string;
+  'Is TCS Applicable': string;
+  'Apply Cost Centres for Ledgers': string;
+  'MSME Enterprise Type': string;
+  'UDYAM Registration Number': string;
+  'MSME Activity Type': string;
+  /** NARRATION — Tally's own "Notes" row on the Ledger Alteration screen,
+   *  distinct from the `Notes` column above (which carries ledger.description
+   *  — an existing, deliberate choice predating this pass; see this
+   *  interface's own earlier doc comment for why. Kept both rather than
+   *  overloading one column and silently dropping the other's data). */
+  'Tally Notes': string;
+  'IFSC Code': string;
+  'Account Holder Name': string;
+  Branch: string;
+  'SWIFT Code': string;
+  'BSR Code': string;
+  'Bank Name': string;
+  'Bank Account Number': string;
+  'Transaction Type': string;
+  /**
+   * Added 2026-11-12 — writes into Zoho's own REAL "TDS Percentage" column
+   * (already present in the template, previously left blank — see this
+   * interface's own doc comment on why writing a misleading 0 was avoided).
+   * Only populated when tdsSpecialRate is a genuine, explicit NON-ZERO
+   * override — VERIFIED live across all 8,195 real ledgers on this company:
+   * tdsSpecialRate is uniformly 0 (not one genuine override configured
+   * anywhere), and Tally's raw XML always carries "0" rather than an empty
+   * tag for this field, so 0 can't be told apart from "never configured" —
+   * writing it as a flat percentage would wrongly claim "0% TDS always
+   * applies" when it really means "no ledger-level override; the rate
+   * depends on the Nature of Payment selected per voucher," something this
+   * project has no data for (same reasoning as 'Buyer/Lessee Type's — see
+   * this file's own doc comment — but here the GUARD is conditional instead
+   * of omitting the column entirely, since a genuine override WOULD be
+   * meaningful real data if a company ever configures one).
+   */
+  'TDS Percentage': number | '';
+  /**
+   * Added 2026-11-14 — a Sundry Debtor CAN carry its own GST rate/
+   * taxability exactly like an expense ledger does for COA (see
+   * ledger.mapper.ts's identical 'GST Rate'/'Taxability Type' columns);
+   * TallyLedger.gstRate/gstTaxability are already fetched for every ledger
+   * regardless of group, just never surfaced here before. Blank on both of
+   * this company's two real Customer screenshots this was requested from
+   * ("3C SALES & SERVICE PRIVATE LIMITED"/"ADMORE ENTERPRISES") — confirmed
+   * via a wildcard NATIVEMETHOD=* dump that GSTDETAILS.LIST is genuinely
+   * empty on both — but wired up the same way as every other field here so
+   * it reports a real value for any ledger that does have one configured.
+   */
+  'Tax Rate': number | '';
+  'Taxability Type': string;
+  /**
+   * Added 2026-11-14 alongside 'Tax Rate'/'Taxability Type' — genuinely
+   * rare on a Sundry Debtor (0/3,431 real customer ledgers on this company
+   * have one; VERIFIED live on a real VENDOR instead, "Natur Tec India Pvt
+   * Ltd (COMPOSTABLE GRANULE )", hsnCode "39206999", gstRate/gstTaxability
+   * both null for that same ledger — HSN and a GST rate are independently
+   * configurable in Tally, not a package deal), but a real column was
+   * simply missing for it until now.
+   */
+  'HSN/SAC': string;
+  'HSN/SAC Description': string;
 }
 
 /**
@@ -130,6 +217,34 @@ export class CustomerMapper {
       Website: ledger.website ?? '',
       'Credit Limit': ledger.creditLimit ?? '',
       'Conact Display Name': ledger.contactPersonName ?? '',
+      'Master ID': ledger.masterId ?? '',
+      Fax: ledger.fax ?? '',
+      'CC Email': ledger.emailCc ?? '',
+      'Default WhatsApp No': ledger.defaultWhatsAppContactLabel ?? '',
+      'Additional Addresses': formatAdditionalAddresses(ledger.additionalAddresses),
+      'Is TDS Deductible': formatYesNo(ledger.isTdsApplicable),
+      'TDS Deductee Type': ledger.tdsDeducteeType ?? '',
+      'TDS Special Rate': ledger.tdsSpecialRate ?? '',
+      'Deduct TDS in Same Voucher': formatYesNo(ledger.deductTdsInSameVoucher),
+      'Is TCS Applicable': formatYesNo(ledger.isTcsApplicable),
+      'Apply Cost Centres for Ledgers': formatYesNo(ledger.applyCostCentres),
+      'MSME Enterprise Type': ledger.msmeEnterpriseType ?? '',
+      'UDYAM Registration Number': ledger.msmeUdyamRegistrationNumber ?? '',
+      'MSME Activity Type': ledger.msmeActivityType ?? '',
+      'Tally Notes': ledger.notes ?? '',
+      'IFSC Code': ledger.ifscCode ?? '',
+      'Account Holder Name': ledger.accountHolderName ?? '',
+      Branch: ledger.branchName ?? '',
+      'SWIFT Code': ledger.swiftCode ?? '',
+      'BSR Code': ledger.bsrCode ?? '',
+      'Bank Name': ledger.bankName ?? '',
+      'Bank Account Number': ledger.bankAccountNumber ?? '',
+      'Transaction Type': ledger.transactionType ?? '',
+      'TDS Percentage': ledger.tdsSpecialRate ? ledger.tdsSpecialRate : '',
+      'Tax Rate': ledger.gstRate ?? '',
+      'Taxability Type': ledger.gstTaxability ?? '',
+      'HSN/SAC': ledger.hsnCode ?? '',
+      'HSN/SAC Description': ledger.hsnDescription ?? '',
     };
   }
 }

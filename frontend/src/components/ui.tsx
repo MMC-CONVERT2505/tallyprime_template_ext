@@ -54,3 +54,15 @@ export function EmptyState({ message }: { message: string }) {
     </div>
   );
 }
+
+/** Fires a downloaded Blob as a file save — shared by every "Download
+ *  Excel"/"Download .zip" button across the app (Extractions, Tally
+ *  Direct, Full Sync, Bulk Export). */
+export function saveBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
