@@ -11,9 +11,14 @@ import {
   Res,
   StreamableFile,
 } from '@nestjs/common';
+import { ExtractionType } from '@prisma/client';
 import { Response } from 'express';
+import { flattenAdditionalAddressesInRawRows } from '../excel/additional-address-columns.util';
 import { ExcelGeneratorService } from '../excel/excel-generator.service';
 import { sanitizeSheetName } from '../excel/sheet-name.util';
+import { buildVoucherDebugSheets } from '../excel/voucher-debug-sheets.builder';
+import { ZOHO_ENTITIES, templatePathFor } from '../mapping/zoho-entity.map';
+import { TallyVoucher } from './interfaces/tally.interfaces';
 import { CreateTallyJobDto } from './dto/create-tally-job.dto';
 import {
   ExtractLedgersDto,
@@ -366,14 +371,28 @@ export class TallyController {
   /**
    * The same job's result as a one-sheet .xlsx — Tally Direct's "download
    * what I just ran" counterpart to the Extractions tab's Zoho-template
-   * download (which this project deliberately doesn't replicate here: a
-   * Tally Direct job's result is a raw TallyLedger[]/TallyGroup[]/... array,
-   * not Zoho-import-shaped rows, so this reuses the Full Sync Explorer's
-   * same dynamic-header debug-sheet builder instead of writeIntoTemplate —
-   * see ExcelGeneratorService.buildDebugWorkbook). Only meaningful for a
-   * tabular (array) result; Probe/RAW-report jobs return a single object,
-   * not a record list, so this fails loudly for those rather than
-   * fabricating a one-row sheet nobody asked for.
+   * download. Every type except INVOICE/VOUCHERS is a raw TallyLedger[]/
+   * TallyGroup[]/... array, not Zoho-import-shaped rows, so those reuse the
+   * Full Sync Explorer's same dynamic-header debug-sheet builder instead of
+   * writeIntoTemplate (see ExcelGeneratorService.buildDebugWorkbook).
+   * INVOICE (added 2026-11-17 — see extraction-action.map.ts's
+   * DERIVED_VOUCHER_TYPES doc comment) is the one exception: its result is
+   * already real ZohoInvoiceRow objects, so this writes them into the exact
+   * same Invoice.xlsx template Full Sync's exportMappedExcel uses — the
+   * whole point of adding this job type was a real Zoho-import-ready file,
+   * not another debug sheet. VOUCHERS (added 2026-11-19) is the other
+   * exception, for a different reason: the generic one-row-per-voucher
+   * debug sheet was collapsing every TallyVoucher's nested ledgerEntries/
+   * inventoryEntries/billAllocations into unreadable JSON blobs — exactly
+   * why "bills weren't appearing in multiple lines" — so this builds
+   * buildVoucherDebugSheets' own flat sheet instead (one row per inventory
+   * line, every voucher/ledger field repeated — see that file's doc
+   * comment for the full shape, CHANGED 2026-11-21 from an earlier 3-sheet
+   * Header/Ledger Entries/Inventory Entries split to a single sheet per
+   * explicit request). Only meaningful for a tabular (array) result; Probe/
+   * RAW-report jobs return a single object, not a record list, so this
+   * fails loudly for those rather than fabricating a one-row sheet nobody
+   * asked for.
    */
   @Get('jobs/:id/excel')
   async jobExcel(@Param('id') id: string, @Res({ passthrough: true }) res: Response) {
@@ -386,17 +405,57 @@ export class TallyController {
       );
     }
     const rows = result as Record<string, unknown>[];
-    // Same "(no records)" fallback as TallyFullSyncExportService's raw
-    // sheets — a genuinely empty result still downloads as a valid sheet,
-    // not a blank/malformed header row.
-    const headers = rows.length > 0 ? this.deriveDynamicHeaders(rows) : ['(no records)'];
-    const sheetName = sanitizeSheetName(job.type, new Set());
-    const buffer = await this.excel.buildDebugWorkbook([{ name: sheetName, headers, rows }]);
+
+    const buffer =
+      job.type === ExtractionType.INVOICE
+        ? await this.excel.writeIntoTemplate(
+            templatePathFor('INVOICE'),
+            ZOHO_ENTITIES.INVOICE.sheetName,
+            rows,
+          )
+        : job.type === ExtractionType.VOUCHERS
+          ? await this.excel.buildDebugWorkbook(
+              buildVoucherDebugSheets(
+                rows as unknown as TallyVoucher[],
+                // Best-effort HSN/SAC + GST Rate + Type of Supply join (see
+                // buildVoucherDebugSheets' doc comment) — a single extra
+                // unscoped Stock Items fetch, same lean call
+                // live-extraction-audit.ts already uses, acceptable here
+                // since this is an on-demand download, not a hot path.
+                // Swallows a failure (e.g. Tally unreachable right now)
+                // rather than failing the whole Excel download over a
+                // join that's additive, not essential.
+                await this.masters.getStockItems(job.company ?? undefined).catch(() => []),
+              ),
+            )
+          : await this.buildDebugWorkbookFor(job.type, rows);
     res.set({
       'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       'Content-Disposition': `attachment; filename="${this.sanitizeFilename(job.company ?? job.type)}-${job.type}.xlsx"`,
     });
     return new StreamableFile(buffer);
+  }
+
+  /** The non-INVOICE/non-VOUCHERS branch of jobExcel, split out to keep that
+   *  method readable — same dynamic-header debug-sheet building it always
+   *  did, now flattening additionalAddresses (LEDGERS/CUSTOMER/VENDOR/COA)
+   *  into separate columns first — see
+   *  flattenAdditionalAddressesInRawRows' doc comment for why: the generic
+   *  per-cell formatter was squashing it into one unreadable blob, the same
+   *  "bills not in multiple lines" class of defect voucher-debug-sheets.
+   *  builder.ts already fixes for VOUCHERS. A no-op for every other job
+   *  type (STOCK_ITEMS, GROUPS, ...), which carry no such field. */
+  private async buildDebugWorkbookFor(
+    jobType: string,
+    rawRows: Record<string, unknown>[],
+  ): Promise<Buffer> {
+    const rows = flattenAdditionalAddressesInRawRows(rawRows);
+    // Same "(no records)" fallback as TallyFullSyncExportService's raw
+    // sheets — a genuinely empty result still downloads as a valid sheet,
+    // not a blank/malformed header row.
+    const headers = rows.length > 0 ? this.deriveDynamicHeaders(rows) : ['(no records)'];
+    const sheetName = sanitizeSheetName(jobType, new Set());
+    return this.excel.buildDebugWorkbook([{ name: sheetName, headers, rows }]);
   }
 
   /** Union of keys across every row, in first-seen order — same convention

@@ -64,6 +64,230 @@ describe('InvoiceMapper', () => {
     expect(rows[1]['Item Name']).toBe('Widget B');
   });
 
+  // Reproduces the real live shape of Invoice AJP/26-27/6 — see
+  // TallyVoucher's irn-through-dueDateOfPayment doc comments and
+  // invoice.mapper.ts's own doc comment for the full live verification.
+  it('maps PurchaseOrder into the real Zoho column, and the e-Invoice/Buyer/Consignee/Dispatch fields into review-only columns', () => {
+    const mapper = new InvoiceMapper(buildStockItemIndex([]));
+    const [row] = mapper.toInvoiceRows([
+      voucher({
+        buyerOrderNumber: 'NIMS/ENNG/3052',
+        buyerOrderDate: '20260324',
+        buyerName: 'NIMS University Rajasthan (Jaipur )',
+        buyerAddress: 'NIMS University Campus, Dr. B.S. Tomar City\nJaipur, Rajasthan, INDIA-303121',
+        consigneeName: 'NIMS University Rajasthan',
+        consigneeGstin: '08AAAJN0906E1ZJ',
+        consigneeState: 'Rajasthan',
+        consigneePincode: '303121',
+        consigneeCountry: 'India',
+        dispatchFromName: 'AJP IMPEX PRIVATE LIMITED',
+        dispatchFromAddress: 'Plot No.-50, Sector-34, EHTP\nKhandsa, Gurgaon, Haryana-122004',
+        dispatchFromState: 'Haryana',
+        dispatchFromPincode: '122004',
+        dispatchFromPlace: 'GURGAON',
+        transporterName: null,
+        finalDestination: null,
+        priceLevel: null,
+        irn: 'dc8e23d63ee87f150299deebe83a8f56beabf034b347b216ae634f0e523aae62',
+        irnAckNumber: '132626416370892',
+        irnAckDate: '20260401',
+        isIrnCancelled: false,
+        irnCancelDate: null,
+        irnCancelReason: null,
+        inventoryEntries: [
+          {
+            stockItemName: 'Garbage Bag Black Small',
+            quantity: 250,
+            rate: 65,
+            rateUnit: 'kgs',
+            amount: 16250,
+            discountPercent: 0,
+            accountLedgerName: 'GST INTER-STATE SALE',
+          },
+        ],
+      }),
+    ]);
+
+    expect(row.PurchaseOrder).toBe('NIMS/ENNG/3052');
+    expect(row.Per).toBe('kgs');
+    expect(row.IRN).toBe('dc8e23d63ee87f150299deebe83a8f56beabf034b347b216ae634f0e523aae62');
+    expect(row['IRN Ack Number']).toBe('132626416370892');
+    expect(row['IRN Ack Date']).toBe('20260401');
+    expect(row['IRN Cancelled']).toBe('No');
+    expect(row['Buyer Order Date']).toBe('20260324');
+    expect(row['Buyer Name']).toBe('NIMS University Rajasthan (Jaipur )');
+    expect(row['Consignee Name']).toBe('NIMS University Rajasthan');
+    expect(row['Consignee GSTIN']).toBe('08AAAJN0906E1ZJ');
+    expect(row['Dispatch From Place']).toBe('GURGAON');
+    expect(row['Dispatched Through']).toBe('');
+    expect(row.Destination).toBe('');
+    expect(row['Price Level']).toBe('');
+  });
+
+  // Reference No. and Location / Godown previously called genuinely
+  // unavailable — Reference maps to the already-fetched/parsed
+  // TallyVoucher.reference (just never surfaced on Invoice.xlsx before),
+  // and Godown is the new per-line TallyInventoryEntry.godown — see
+  // invoice.mapper.ts's doc comment for the full live verification (full
+  // day's real traffic, 214 vouchers, 2026-04-01).
+  it('maps Reference No. (voucher-level) and Location / Godown (per inventory line)', () => {
+    const mapper = new InvoiceMapper(buildStockItemIndex([]));
+    const [row] = mapper.toInvoiceRows([
+      voucher({
+        reference: '3719',
+        inventoryEntries: [
+          {
+            stockItemName: 'Garbage Bag Black Small',
+            quantity: 250,
+            rate: 65,
+            amount: 16250,
+            discountPercent: 0,
+            accountLedgerName: 'GST INTER-STATE SALE',
+            godown: 'Main Location',
+          },
+        ],
+      }),
+    ]);
+
+    expect(row['Reference No.']).toBe('3719');
+    expect(row['Location / Godown']).toBe('Main Location');
+  });
+
+  it('leaves Reference No. and Location / Godown blank rather than guessing when Tally has none', () => {
+    const mapper = new InvoiceMapper(buildStockItemIndex([]));
+    const [row] = mapper.toInvoiceRows([
+      voucher({
+        reference: null,
+        inventoryEntries: [
+          {
+            stockItemName: 'Widget A',
+            quantity: 1,
+            rate: 100,
+            amount: 100,
+            discountPercent: null,
+            accountLedgerName: null,
+          },
+        ],
+      }),
+    ]);
+
+    expect(row['Reference No.']).toBe('');
+    expect(row['Location / Godown']).toBe('');
+  });
+
+  it('maps Dispatch Doc No., and prefers the per-line item description override over the item master Description', () => {
+    const mapper = new InvoiceMapper(
+      buildStockItemIndex([item({ name: 'Garbage Bag Black Small', description: 'Generic garbage bag' })]),
+    );
+    const [row] = mapper.toInvoiceRows([
+      voucher({
+        dispatchDocNumber: 'LR-99231',
+        inventoryEntries: [
+          {
+            stockItemName: 'Garbage Bag Black Small',
+            quantity: 250,
+            rate: 65,
+            amount: 16250,
+            discountPercent: 0,
+            accountLedgerName: 'GST INTER-STATE SALE',
+            lineDescription: '24*26',
+          },
+        ],
+      }),
+    ]);
+
+    expect(row['Dispatch Doc No.']).toBe('LR-99231');
+    expect(row['Item Desc']).toBe('24*26');
+  });
+
+  it('falls back to the item master Description when a line has no override', () => {
+    const mapper = new InvoiceMapper(
+      buildStockItemIndex([item({ name: 'Widget A', description: 'Generic widget' })]),
+    );
+    const [row] = mapper.toInvoiceRows([
+      voucher({
+        inventoryEntries: [
+          {
+            stockItemName: 'Widget A',
+            quantity: 1,
+            rate: 100,
+            amount: 100,
+            discountPercent: null,
+            accountLedgerName: null,
+          },
+        ],
+      }),
+    ]);
+
+    expect(row['Item Desc']).toBe('Generic widget');
+  });
+
+  // Due Date previously only ever resolved from the party ledger entry's
+  // own BILLALLOCATIONS.LIST credit period, which VERIFIED live as always
+  // null/unset for every real voucher on this company — this test proves
+  // the fallback to the voucher's own flat BASICDUEDATEOFPYMT field now
+  // fills it in instead of leaving Due Date blank.
+  it('falls back to the voucher\'s own dueDateOfPayment ("30 Days") for Due Date when no bill-wise credit period resolved', () => {
+    const mapper = new InvoiceMapper(buildStockItemIndex([]));
+    const [row] = mapper.toInvoiceRows([
+      voucher({
+        date: '20260401',
+        dueDateOfPayment: '30 Days',
+        ledgerEntries: [
+          { ledgerName: 'ABC Traders', amount: -1000, isDeemedPositive: true, isDebit: true, billCreditPeriodDays: null, billAllocations: [] },
+        ],
+        inventoryEntries: [
+          { stockItemName: 'Widget A', quantity: 1, rate: 1000, amount: 1000, discountPercent: null, accountLedgerName: null },
+        ],
+      }),
+    ]);
+
+    expect(row['Due Date']).toEqual(new Date(Date.UTC(2026, 3, 31, 12)));
+    // Payment Terms/Payment Terms Label are REAL Zoho columns that reuse
+    // this exact same resolved value — see invoice.mapper.ts's doc comment.
+    expect(row['Payment Terms']).toBe(30);
+    expect(row['Payment Terms Label']).toBe('30 Days');
+  });
+
+  it('leaves Payment Terms/Payment Terms Label blank rather than guessing when neither source resolves', () => {
+    const mapper = new InvoiceMapper(buildStockItemIndex([]));
+    const [row] = mapper.toInvoiceRows([
+      voucher({
+        dueDateOfPayment: null,
+        ledgerEntries: [
+          { ledgerName: 'ABC Traders', amount: -1000, isDeemedPositive: true, isDebit: true, billCreditPeriodDays: null, billAllocations: [] },
+        ],
+        inventoryEntries: [
+          { stockItemName: 'Widget A', quantity: 1, rate: 1000, amount: 1000, discountPercent: null, accountLedgerName: null },
+        ],
+      }),
+    ]);
+
+    expect(row['Payment Terms']).toBe('');
+    expect(row['Payment Terms Label']).toBe('');
+  });
+
+  it('prefers the bill-wise credit period over dueDateOfPayment when both resolve', () => {
+    const mapper = new InvoiceMapper(buildStockItemIndex([]));
+    const [row] = mapper.toInvoiceRows([
+      voucher({
+        date: '20260401',
+        dueDateOfPayment: '30 Days',
+        ledgerEntries: [
+          { ledgerName: 'ABC Traders', amount: -1000, isDeemedPositive: true, isDebit: true, billCreditPeriodDays: 10, billAllocations: [] },
+        ],
+        inventoryEntries: [
+          { stockItemName: 'Widget A', quantity: 1, rate: 1000, amount: 1000, discountPercent: null, accountLedgerName: null },
+        ],
+      }),
+    ]);
+
+    expect(row['Due Date']).toEqual(new Date(Date.UTC(2026, 3, 11, 12)));
+    // The bill-wise 10 days wins here too, not the dueDateOfPayment's 30.
+    expect(row['Payment Terms']).toBe(10);
+    expect(row['Payment Terms Label']).toBe('10 Days');
+  });
+
   it('returns nothing for a voucher with neither inventory lines nor ledger entries (genuinely empty)', () => {
     const mapper = new InvoiceMapper(buildStockItemIndex([]));
     expect(mapper.toInvoiceRows([voucher({ inventoryEntries: [], ledgerEntries: [] })])).toEqual(

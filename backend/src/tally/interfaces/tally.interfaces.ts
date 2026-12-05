@@ -258,22 +258,19 @@ export interface TallyLedger {
    * inheriting entry's flags on this screen turned out not to be trustworthy
    * real data, just a Tally-internal inheritance artifact.
    *
-   * NOTE on a field this project could NOT find: Tally's screens also show
-   * a deeper "Source of details" row (e.g. "Not Available" for HSN, "Company"
-   * for GST Rate on this same Stock Group) — DISTINCT from
-   * hsnSourceOfDetails/gstSourceOfDetails above (which map to the top-level
-   * "HSN/SAC Details"/"GST Rate Details" cascade selector, confirmed by this
-   * same doc comment's own live evidence). This secondary "Source of
-   * details" value does not appear in the wildcard NATIVEMETHOD=* Collection
-   * dump, nor in the "GST Rate Setup" report (whose only columns are
-   * GSTMASTERDISPNAME/GSTRATEAPPLFROM/GSTRATETAXTYPE/GSTRATEIGSTRATE/
-   * HSNSACAPPLFROM/HSNSACCODE — no source/classification column at all), nor
-   * under a guessed "HSN/SAC Setup" report name (Tally: "Could not find
-   * Report 'HSN/SAC Setup'!"). Same class of finding as the chart-of-
-   * accounts Group GST cascade value (see TallyGroup's doc comment): Tally's
-   * UI resolves and displays it, but does not expose it via TDL Collection
-   * or any discovered report — not implemented here because it genuinely
-   * cannot be, not because it wasn't tried.
+   * UPDATE 2026-11-18: Tally's screens also show a deeper "Source of
+   * details" row (e.g. "Not Available" for HSN, "Company" for GST Rate on
+   * this same Stock Group) — DISTINCT from hsnSourceOfDetails/
+   * gstSourceOfDetails above (which map to the top-level "HSN/SAC Details"/
+   * "GST Rate Details" cascade selector). This was previously marked as a
+   * field this project could NOT find — confirmed absent from the wildcard
+   * NATIVEMETHOD=* dump, the "GST Rate Setup" report's own columns, and a
+   * guessed "HSN/SAC Setup" report name. Still true: no RAW Tally field or
+   * report exposes it. But it turned out not to need one — see
+   * TallyStockGroup.effectiveHsnSourceName's doc comment: it's COMPUTED as
+   * a byproduct of the exact same cascade walk effectiveHsnCode/
+   * effectiveGstRate already perform, since the "source" is simply which
+   * node that walk's own ownValue/reportValue resolved.
    */
   reverseChargeApplicable?: boolean | null;
   /** "Services"/"Goods" — see TallyStockItem.itemType's doc comment; same
@@ -378,16 +375,92 @@ export interface TallyLedger {
   /**
    * CONTACTDETAILS.LIST's "which of this ledger's OTHER contact numbers is
    * flagged as the default WhatsApp contact" label (e.g. "Primary Mobile
-   * No.") — NOT a second phone number; see
-   * TallyResponseParser.readDefaultWhatsAppLabel's doc comment for why.
+   * No.", but also real person names like "Saurabhh Sharma" or a bare
+   * number typed as the name itself, e.g. "9958505143") — kept purely as
+   * display metadata (matches Tally's own Ledger Alteration screen's
+   * "Default WhatsApp No.: Primary Mobile No." row), NOT the resolved
+   * number — see defaultWhatsAppNumber for that.
    */
   defaultWhatsAppContactLabel?: string | null;
-  /** LEDMULTIADDRESSLIST.LIST — Tally's "Set/alter multiple mailing
-   *  details" feature (e.g. a genuine branch office address), confirmed
-   *  populated on 62 real ledgers. Empty array, not null, when unset — same
-   *  "don't fabricate a distinction the data doesn't carry" convention as
-   *  gstRateDetails. */
-  additionalAddresses?: { addressName: string | null; address: string | null }[];
+  /**
+   * The ACTUAL resolved WhatsApp number, added 2026-11-18 after live
+   * verification corrected an earlier (wrong) conclusion: the CONTACTDETAILS
+   * entry's own PHONENUMBER/COUNTRYISDCODE was believed to always be blank
+   * ("its own PHONENUMBER sub-field was blank on the one real populated
+   * example found") — re-tested against a full real chart of accounts
+   * (8,195 ledgers) and found populated on 715 of them, including the exact
+   * literal-label case Tally's own UI resolves and displays inline (e.g.
+   * "Default WhatsApp No.: Primary Mobile No. (+91-0124-2824000)" on RICO
+   * AUTO INDUSTRIES LTD., MasterID 5266) — the earlier "one real example"
+   * simply happened to be one of the other 4,870 where it's genuinely
+   * blank.
+   *
+   * Also falls back to this ledger's own `mobile` directly in the parser
+   * (not left to callers) for two further cases VERIFIED live to both mean
+   * "use my own mobile number": an explicit "Primary Mobile No." label with
+   * no PHONENUMBER of its own, and CONTACTDETAILS.LIST being entirely empty
+   * (confirmed on "3MELECTRO & COMM I (BANGLORE)", MasterID 2569 — no
+   * entries at all, yet Tally's own screen still resolves and shows
+   * "Primary Mobile No. (+91-9886662075)", its own implicit default). Doing
+   * this in the parser itself — not just inside the Zoho Customer/Vendor
+   * mappers — means Tally Direct's own raw export shows the resolved number
+   * too. Still genuinely null for many ledgers even after that fallback —
+   * most of this company's generically-labelled ledgers have no mobile
+   * number recorded anywhere Tally itself could show one, not a gap in
+   * this project's extraction.
+   */
+  defaultWhatsAppNumber?: string | null;
+  /**
+   * LEDMULTIADDRESSLIST.LIST — Tally's "Set/alter multiple mailing details"
+   * feature (e.g. a genuine branch office address), confirmed populated on
+   * 62 real ledgers. Empty array, not null, when unset — same "don't
+   * fabricate a distinction the data doesn't carry" convention as
+   * gstRateDetails.
+   *
+   * Expanded 2026-11-18 past just addressName/address — Tally's own
+   * "Mailing Details for: <name>" screen shows a full contact record per
+   * additional address (state/country/pincode/contact person/phone/mobile/
+   * fax/email/PAN/TIN/CST/GSTIN), none of which this project previously
+   * captured. Each new field needed its OWN explicit NATIVEMETHOD (see
+   * EnvelopeBuilder.buildLedgersRequest's doc comment) — the plain
+   * LEDMULTIADDRESSLIST.LIST fetch alone only brings back a narrower
+   * default subset (address/state/pincode/country/addressName/
+   * gstRegistrationType), a different nested-list quirk than
+   * CONTACTDETAILS.LIST (whose sub-fields all come through on one plain
+   * fetch) — VERIFIED live against a full real chart of accounts (8,195
+   * ledgers, 8,249 additional-address entries): gstin real-populated on 84,
+   * phone on 6, contactPerson on 6, email on 1, panNumber on 1 — genuinely
+   * real fields, just rarely used by this company (mobile/fax/cst/tin/city
+   * are 0/8,249 here but still real, self-closing-tag-confirmed fields).
+   */
+  additionalAddresses?: {
+    addressName: string | null;
+    address: string | null;
+    state?: string | null;
+    country?: string | null;
+    pincode?: string | null;
+    city?: string | null;
+    contactPerson?: string | null;
+    phone?: string | null;
+    mobile?: string | null;
+    fax?: string | null;
+    email?: string | null;
+    /** INCOMETAXNUMBER — this address's own PAN, distinct from the
+     *  ledger's own top-level PAN (TallyLedger has none today). */
+    panNumber?: string | null;
+    /** VATTINNUMBER — the legacy VAT-era "TIN/sales tax no." label on
+     *  Tally's own Mailing Details screen. */
+    tinNumber?: string | null;
+    /** INTERSTATESTNUMBER — the legacy "CST no." (Central Sales Tax,
+     *  historically the tax on inter-state sales) label on Tally's own
+     *  Mailing Details screen. */
+    cstNumber?: string | null;
+    /** PARTYGSTIN — this specific address's own GSTIN/UIN, distinct from
+     *  this ledger's main LEDGSTREGDETAILS.LIST registration (a branch
+     *  office can carry its own separate GST registration). */
+    gstin?: string | null;
+    gstRegistrationType?: string | null;
+  }[];
   /**
    * This Ledger's own PARENT's parent — e.g. "Indirect Expenses" for a
    * ledger under "Office Exp" — matches the second line of Tally's own
@@ -746,6 +819,22 @@ export interface TallyStockGroup {
   effectiveGstRate: number | null;
   effectiveHsnCode: string | null;
   /**
+   * COMPUTED, not a raw Tally field — Tally's own "Source of details" row on
+   * the HSN/SAC Details/GST Rate Details screens (e.g. "Plastic" when a
+   * Stock Item/Group's HSN cascades from that Stock Group). See
+   * TallyGroup.reverseChargeApplicable's doc comment for the exhaustive
+   * live search that already confirmed this specific row is NOT exposed
+   * via TDL Collection or any discovered report. Added 2026-11-18 as a
+   * computed equivalent instead: `resolveUpStockGroupChain` already walks
+   * the exact same cascade Tally's UI displays, so the name of whichever
+   * ancestor actually resolved the value IS this field — null when this
+   * Stock Group's OWN value resolved it (Tally's UI only shows this row
+   * once the top-level selector already says "As per Company/Stock Group",
+   * i.e. this interface's own hsnSourceOfDetails/gstSourceOfDetails).
+   */
+  effectiveHsnSourceName?: string | null;
+  effectiveGstSourceName?: string | null;
+  /**
    * Added 2026-11-12 — the per-duty-head breakdown behind effectiveGstRate,
    * for the same screenshot-driven requirement that needs "CGST Rate"/"SGST/
    * UTGST Rate" as their own columns, not just the combined percentage.
@@ -934,6 +1023,37 @@ export interface TallyVoucherType {
    *  project doesn't have independent confirmation of the correct mapping
    *  for. */
   isDeemedPositive: boolean | null;
+  /**
+   * The RESERVEDNAME XML attribute on this voucher type's own object — added
+   * 2026-11-16 after a serious live-confirmed bug: this project's Invoice/
+   * Bill/Credit Note/Stock Journal Zoho mapping matched a voucher's TallyVoucher.
+   * voucherType against the LITERAL string "Sales"/"Purchase"/"Credit Note"/
+   * "Stock Journal" — but Tally lets a company fully rename even its
+   * standard/built-in voucher types, and AJP IMPEX PRIVATE LIMITED (From 25 )
+   * has done exactly that: its real Sales-behavior voucher type is named
+   * "Invoice" (33 real vouchers on one sampled day), with "TAX INVOICE"/
+   * "Invoice Before Booked"/"Invoice of Delivery Note"/"PERFORMA INVOICE"/
+   * "Ask Samples Invoice"/"CBRE Invoice Sample"/"Compass Samples Invocie" all
+   * further custom variants BASED ON it (parent chain) — literally ZERO real
+   * vouchers are typed "Sales" on this company, so every one of those was
+   * silently excluded from the Invoice export.
+   *
+   * RESERVEDNAME is Tally's own stable, non-renameable behavior marker — the
+   * exact mechanism TallyLedger.reservedName already uses for system ledgers
+   * ("Profit & Loss A/c"), just on voucher types instead. VERIFIED live: the
+   * self-referential root of each chain carries the real value (Invoice's
+   * own RESERVEDNAME is "Sales"; Stock Journal's is "Stock Journal"; "Credit
+   * Note-1" — the self-referential root here, NOT "Credit Note", which
+   * points TO it — carries "Credit Note"), while every child in the chain
+   * (TAX INVOICE, Manufacturing Journal, "Credit Note" itself) carries a
+   * genuinely empty RESERVEDNAME of its own. Resolving a voucher type's TRUE
+   * behavior means walking the `parent` chain to the first node (including
+   * itself) with a non-null reservedName — see VoucherTypeHierarchyResolver.
+   * Optional, like every other field added fresh to an existing interface in
+   * this project, so existing TallyVoucherType object literals/fixtures
+   * don't all need updating to keep compiling.
+   */
+  reservedName?: string | null;
 }
 
 export interface TallyLedgerEntry {
@@ -959,14 +1079,31 @@ export interface TallyLedgerEntry {
    */
   billCreditPeriodDays: number | null;
   /**
-   * BILLALLOCATIONS.LIST's own NAME/AMOUNT per allocation — every entry
-   * kept, unlike billCreditPeriodDays above (a payment/credit can apply
-   * against more than one bill). Best-effort, not yet live-verified against
-   * a genuinely non-empty case for the same reason billCreditPeriodDays
-   * isn't (see its doc comment). Optional, same reasoning as
-   * TallyLedger.ifscCode above.
+   * BILLALLOCATIONS.LIST's own NAME/AMOUNT/BILLTYPE/BILLCREDITPERIOD per
+   * allocation — every entry kept, unlike billCreditPeriodDays above (a
+   * payment/credit can apply against more than one bill; this is the
+   * literal fix for "bills not appearing in multiple lines" in the Tally
+   * Direct view). VERIFIED live 2026-11-19 against two real vouchers — see
+   * TallyResponseParser.readBillAllocations' doc comment for the exact
+   * values (a Purchase voucher's `{name: "RY/26-27/67", billType: "New
+   * Ref", billCreditPeriodDays: null}`; a Credit Note's `{name:
+   * "AJP/24-25/2602", billType: "Agst Ref", billCreditPeriodDays: 30}`) and
+   * for the real fetch-gap bug this closes (NAME/BILLTYPE/
+   * BILLCREDITPERIOD were previously silently absent on every real
+   * voucher, not just sparse data as earlier doc comments here claimed).
+   * `billType` is Tally's own bill-reference kind — "New Ref"/"Agst Ref"/
+   * "Advance"/"On Account" — and an "Agst Ref" entry's `name` doubles as
+   * this project's best available signal for a Credit Note's "Original
+   * Invoice No." (see TallyVoucher's doc comment for why no separate field
+   * was added instead). Optional, same reasoning as TallyLedger.ifscCode
+   * above.
    */
-  billAllocations?: { name: string | null; amount: number | null }[];
+  billAllocations?: {
+    name: string | null;
+    amount: number | null;
+    billType: string | null;
+    billCreditPeriodDays: number | null;
+  }[];
   /**
    * GSTOVRDNCLASSIFICATION/GSTOVRDNINELIGIBLEITC on ALLLEDGERENTRIES.LIST —
    * added 2026-11-12. Confirmed REAL via Tally's own official TDL developer
@@ -985,6 +1122,63 @@ export interface TallyLedgerEntry {
    */
   gstOverrideClassification?: string | null;
   gstIneligibleItc?: boolean | null;
+  /**
+   * AllLedgerEntries.Narration — a per-ledger-entry narration, distinct
+   * from TallyVoucher.narration (the voucher's own top-level one). Added
+   * 2026-11-20, re-investigated after "Additional Descriptions for
+   * Ledgers" was initially concluded unreachable (a different field,
+   * BASICUSERDESCRIPTION, genuinely IS Inventory-Entry-only — see
+   * TallyInventoryEntry.lineDescription — and came back absent for ledger
+   * entries). This sibling field IS present (confirmed via
+   * EnvelopeBuilder.buildVoucherWildcardProbeRequest against two real
+   * vouchers), just null on all 7 sampled entries across both (this
+   * company doesn't fill it in) — same "real field, sparse real-world
+   * data" category as billCreditPeriodDays before this change's own
+   * BILLALLOCATIONS fetch-gap fix.
+   */
+  narration?: string | null;
+  /**
+   * Cost Centre allocation (CATEGORYALLOCATIONS.LIST -> NAME inside
+   * COSTCENTREALLOCATIONS.LIST) deliberately has NO field here. VERIFIED
+   * live 2026-11-18 that this data is genuinely real — a full "All Masters"
+   * native backup-style export shows it populated on 4 real ledger entries
+   * (2026-04-01), e.g. the "Electricity Expenses" ledger on Payment #25
+   * allocated to the "Electricity Expenses" cost centre, -3328.00 — but
+   * CONFIRMED UNREACHABLE via the Collection/FETCH mechanism this entire
+   * extraction pipeline is built on, across 4 separately-tested FETCH
+   * syntaxes against that exact same ledger entry (AllLedgerEntries.
+   * CategoryAllocations.List alone; …CategoryAllocations.CostCentreAllocations
+   * .List; …CategoryAllocations.List.CostCentreAllocations.List; and the bare
+   * scalar …CostCentreAllocations.Name) — every one came back with
+   * CATEGORYALLOCATIONS.LIST itself empty. BillAllocations (one level of
+   * nesting: a list of plain NAME/AMOUNT objects) fetches correctly via this
+   * same mechanism; CategoryAllocations is TWO levels (a list whose own
+   * items contain a FURTHER nested list), which this TallyPrime build's
+   * Collection TDL engine appears structurally unable to surface regardless
+   * of FETCH syntax — a platform limitation, not a missing-field gap in this
+   * project's own code, and (unlike Sales vouchers, which never use this
+   * feature anyway per the same investigation) genuinely unreachable even
+   * where real data exists.
+   *
+   * UPDATE 2026-11-19 — re-checked specifically for Purchase/Credit Note
+   * (not just Sales) per an explicit request to confirm rather than assume
+   * this still holds: CATEGORYALLOCATIONS.LIST itself still never appears
+   * anywhere in a full NATIVEMETHOD=* dump of a real Purchase and a real
+   * Credit Note voucher — consistent with the platform limitation above. A
+   * DIFFERENT, modern-TDL-named sibling, COSTTRACKALLOCATIONS.LIST, DOES
+   * exist on both AllLedgerEntries and (one level deeper)
+   * AllInventoryEntries.AccountingAllocations, and — unlike
+   * CategoryAllocations.List — is confirmed REACHABLE via this same
+   * Collection/FETCH mechanism: both real sampled vouchers returned a
+   * valid, present (if empty) value for it, the "field resolves, this
+   * record just has none" signal, not the "FETCH path doesn't work at all"
+   * signal CategoryAllocations.List gives. Neither sampled voucher actually
+   * allocates a cost centre, so its populated shape (field names once it
+   * has entries) is still unconfirmed — a genuinely promising lead for a
+   * future pass against a real cost-centre-tagged Purchase/Credit Note
+   * voucher, not wired into a field here without that positive
+   * confirmation.
+   */
 }
 
 export interface TallyStockItem {
@@ -1105,6 +1299,26 @@ export interface TallyStockItem {
   effectiveGstTaxability?: string | null;
   effectiveGstRate?: number | null;
   effectiveHsnCode?: string | null;
+  /**
+   * COMPUTED, not a raw Tally field — see TallyStockGroup.
+   * effectiveHsnSourceName's doc comment for the full live investigation
+   * (VERIFIED on Stock Item "Steel Dustbin", MasterID 6413: own HSN blank,
+   * "HSN/SAC Details: As per Company/Stock Group" in Tally's UI, "Source of
+   * details: Plastic", "HSN/SAC: 3923" — Plastic being this item's own
+   * parent Stock Group). getStockItems populates this by walking UP the
+   * item's own parent Stock Group chain (the SAME resolveUpStockGroupChain
+   * getStockGroups uses for itself) whenever the item's own value AND the
+   * GST Rate Setup report (keyed by the item's own name) both come back
+   * null — a real resolution GAP this fix closes, not just a missing
+   * source label: effectiveHsnCode/effectiveGstRate/effectiveGstTaxability
+   * previously never checked the parent Stock Group chain at all, so any
+   * item inheriting from a group outside the report's own ~1330/5492
+   * coverage came back null even though Tally's UI clearly resolves it.
+   * calling TallyResponseParser.mapStockItems directly leaves all of these
+   * undefined, same as the other effective* fields above.
+   */
+  effectiveHsnSourceName?: string | null;
+  effectiveGstSourceName?: string | null;
   /** See TallyLedger.hsnSourceOfDetails/gstSourceOfDetails' doc comment —
    *  same fields, same shared reader. Added 2026-11-10. */
   hsnSourceOfDetails?: string | null;
@@ -1234,6 +1448,59 @@ export interface TallyInventoryEntry {
    *  5100" line — resolves, empty on that sales-side line). */
   gstOverrideClassification?: string | null;
   gstIneligibleItc?: boolean | null;
+  /**
+   * The unit half of Tally's own RATE field — added 2026-11-16, VERIFIED
+   * live against real Invoice AJP/26-27/6: RATE's raw text is
+   * "65.00/kgs" (and "69.00/kgs" on its other two lines), not a bare
+   * number — this project's existing `rate` field already strips
+   * everything after the "/" via parseTallyForeignAmount (correct for the
+   * numeric rate itself), which silently discarded the "Per" unit the
+   * screenshot-driven requirement asked for. Split out here as its own
+   * field instead of re-parsing the same string twice. Null when RATE
+   * carries no "/" at all (no unit recorded).
+   */
+  rateUnit?: string | null;
+  /**
+   * BATCHALLOCATIONS.LIST -> GODOWNNAME (first/primary allocation) — added
+   * 2026-11-17, VERIFIED live against a full day's real voucher traffic
+   * (214 vouchers, 2026-04-01, AJP IMPEX): populated on 887 of 888 real
+   * inventory lines, almost always "Main Location" but genuinely a live
+   * per-line allocation (this company's other real Godown, "X Godown", is
+   * configured but unused on this sample day) — same nested-list-needs-
+   * explicit-dotted-FETCH quirk as InvoiceOrderList/InvoiceDelNotes (a
+   * plain AllInventoryEntries.List FETCH alone does not surface it).
+   * Overturns this project's earlier conclusion that Location/Godown is
+   * unavailable on Sales vouchers — that conclusion was tested against
+   * only 3 individual vouchers, none of which happened to need a non-
+   * default Godown; a full day's traffic shows the field real and almost
+   * always populated.
+   */
+  godown?: string | null;
+  /**
+   * BATCHALLOCATIONS.LIST -> BATCHNAME (first/primary allocation) — the
+   * user-supplied "Batch details" checklist item's own batch identity (e.g.
+   * "Primary Batch", Tally's generic auto-created fallback when a company
+   * hasn't configured a dated/named batch for this item). Added 2026-11-21,
+   * same list/convention as `godown` above — confirmed real and populated
+   * via a wildcard NATIVEMETHOD=* probe against a real Credit Note.
+   * Manufacturing/expiry dates for this same batch remain unresolved — see
+   * EnvelopeBuilder.buildVouchersRequest's doc comment for the exhaustive
+   * dotted-FETCH attempts already ruled out (neither tag comes back at all,
+   * not even empty, on every batch sampled so far — all "Primary Batch",
+   * Tally's undated fallback, not a genuinely expiry-tracked one).
+   */
+  batchName?: string | null;
+  /**
+   * BASICUSERDESCRIPTION.LIST (TYPE="String", same repeating-string-list
+   * shape as BasicBuyerAddress.List) — added 2026-11-17, VERIFIED live
+   * against a full day's real traffic: 49 real inventory lines carry a
+   * genuine per-SALE override distinct from the stock item master's own
+   * Description (e.g. "24*26", "BLACK", "FRUIT FORK" — size/colour/variant
+   * text entered for this specific sale, not the item's generic
+   * description). Joined with newlines when multi-line, same convention as
+   * every other *AddressList field.
+   */
+  lineDescription?: string | null;
 }
 
 export interface TallyVoucher {
@@ -1306,6 +1573,336 @@ export interface TallyVoucher {
    * master-level equivalent was found despite exhaustive live probing.
    */
   isReverseChargeApplicable?: boolean | null;
+  /**
+   * Fields below added 2026-11-16 — a screenshot-driven pass against the
+   * SAME real Invoice (AJP/26-27/6, AlterID 686793, AJP IMPEX PRIVATE
+   * LIMITED (From 25 )) already used to verify isReverseChargeApplicable
+   * above, found via a wildcard all-fields probe directly against the
+   * Voucher object — not guessed.
+   *
+   * IRN/IRNACKNO/IRNACKDATE: the e-Invoice IRN and its acknowledgement —
+   * VERIFIED live (IRNACKNO "132626416370892" matches this exact
+   * screenshot's "e-Invoice Details" row character-for-character).
+   * IRNCANCELLED/IRNCANCELDATE/IRNCANCELREASON/IRNCANCELCODE: the
+   * screenshot's "e-Invoice Cancellation Details" — all confirmed real
+   * fields, genuinely empty/"No" on this never-cancelled invoice.
+   */
+  irn?: string | null;
+  irnAckNumber?: string | null;
+  irnAckDate?: string | null;
+  isIrnCancelled?: boolean | null;
+  irnCancelDate?: string | null;
+  irnCancelReason?: string | null;
+  /**
+   * IRNCANCELCODE — the e-Invoice cancellation CODE (Tally's reason-code
+   * counterpart to the free-text irnCancelReason above), from the same
+   * "e-Invoice Cancellation Details" screenshot cluster. Added 2026-11-21,
+   * confirmed real via a wildcard NATIVEMETHOD=* probe against the real
+   * Credit Note (#1, AJP IMPEX PRIVATE LIMITED (From 25 ), dated
+   * 1-Apr-2026) already used to verify the rest of this cluster — resolves
+   * (self-closing tag), genuinely empty on this never-cancelled invoice,
+   * same "real field, sparse real-world sample" category as its siblings.
+   */
+  irnCancelCode?: string | null;
+  /** PRICELEVEL — matches the screenshot's "Price Level" field exactly;
+   *  confirmed real, genuinely unset ("Not Applicable") on this voucher. */
+  priceLevel?: string | null;
+  /**
+   * INVOICEORDERLIST.LIST -> BASICPURCHASEORDERNO/BASICORDERDATE — the
+   * screenshot's "Buyers Order no." (and its date). VERIFIED live:
+   * "NIMS/ENNG/3052" / "20260324" — the order number happens to equal this
+   * voucher's own `reference` on this specific invoice (Tally defaults the
+   * order number to the reference when no separate order was tracked
+   * in-app), but they're genuinely different Tally fields, kept separate
+   * rather than assumed identical.
+   */
+  buyerOrderNumber?: string | null;
+  buyerOrderDate?: string | null;
+  /**
+   * BASICBUYERNAME/BASICBUYERADDRESS.LIST — the screenshot's "Party
+   * Details" row, a snapshot of the party's name/address AS RECORDED ON
+   * THIS VOUCHER (not a live join against the current Ledger master, which
+   * could have since changed). Address lines joined with '\n', same
+   * convention as TallyLedger.billingAddress.
+   */
+  buyerName?: string | null;
+  buyerAddress?: string | null;
+  /**
+   * CONSIGNEEMAILINGNAME/CONSIGNEEGSTIN/CONSIGNEESTATENAME/
+   * CONSIGNEEPINCODE/CONSIGNEECOUNTRYNAME — the screenshot's "Consignee
+   * Details". VERIFIED live: a GENUINELY DIFFERENT entity from the party
+   * on this voucher (CONSIGNEEMAILINGNAME "NIMS University Rajasthan",
+   * missing the "(Jaipur)" suffix BASICBUYERNAME carries) — a real
+   * ship-to/consignee distinct from the bill-to party, not a duplicate.
+   * No separate flat consignee ADDRESS.LIST was found on this voucher (only
+   * a nested, genuinely-empty one inside EWAYBILLDETAILS.LIST, since this
+   * company didn't generate an e-way bill for it) — state/pincode/country
+   * are the real fields this project found live; a street-level consignee
+   * address may exist on a voucher that DOES have e-way bill details.
+   */
+  consigneeName?: string | null;
+  consigneeGstin?: string | null;
+  consigneeState?: string | null;
+  consigneePincode?: string | null;
+  consigneeCountry?: string | null;
+  /**
+   * DISPATCHFROMNAME/DISPATCHFROMADDRESS.LIST/DISPATCHFROMSTATENAME/
+   * DISPATCHFROMPINCODE/DISPATCHFROMPLACE — the seller's own dispatch
+   * address for this voucher (part of the screenshot's "Dispatch Details").
+   * VERIFIED live: a real, fully populated address distinct from the
+   * company's registered office (DISPATCHFROMPLACE "GURGAON").
+   */
+  dispatchFromName?: string | null;
+  dispatchFromAddress?: string | null;
+  dispatchFromState?: string | null;
+  dispatchFromPincode?: string | null;
+  dispatchFromPlace?: string | null;
+  /** TRANSPORTERNAME — the screenshot's "Dispatched Through". Confirmed
+   *  real, genuinely empty on this voucher (no e-way bill generated). */
+  transporterName?: string | null;
+  /** BASICFINALDESTINATION — the screenshot's "Destination". Confirmed
+   *  real, genuinely empty on this voucher. */
+  finalDestination?: string | null;
+  /**
+   * BASICDUEDATEOFPYMT — a flat "<N> Days" field (VERIFIED live: "30 Days"
+   * on this exact voucher), parsed with the SAME resolvePaymentTerms
+   * helper ledger-contact.shared.ts already uses for a party ledger's
+   * credit period. This is a GENUINE FIX, not just a new field: the
+   * existing Due Date computation (TallyLedgerEntry.billCreditPeriodDays,
+   * via the party ledger entry's BILLALLOCATIONS.LIST) was always null for
+   * every real voucher checked on this company — this flat per-voucher
+   * field is a second, independent source that actually resolves, and was
+   * silently never read before now.
+   */
+  dueDateOfPayment?: string | null;
+  /**
+   * INVOICEDELNOTES.LIST -> BASICSHIPDELIVERYNOTE/BASICSHIPPINGDATE — the
+   * screenshot's "Delivery Note Date" (plus its number). Added 2026-11-17
+   * after this project's own "Invoice of Delivery Note" test (AJP/26-27/6)
+   * showed this list genuinely empty for that voucher — the SAME "don't
+   * generalize an unexportable finding from a voucher that doesn't use the
+   * feature" lesson as TallyGroup.itcIneligible's doc comment. VERIFIED
+   * live on a REAL "Invoice of Delivery Note"-type voucher instead
+   * (voucher #473, AlterID 700362) — this list is genuinely populated
+   * there: BASICSHIPDELIVERYNOTE "AJP/25-26/858", BASICSHIPPINGDATE
+   * "20250707". Only resolves for a voucher actually generated AGAINST a
+   * delivery note — correctly null on a direct invoice like AJP/26-27/6.
+   */
+  deliveryNoteNumber?: string | null;
+  deliveryNoteDate?: string | null;
+  /**
+   * BASICSHIPDOCUMENTNO — the screenshot's "Dispatch Doc No". Added
+   * 2026-11-17: a real flat field (self-closing under wildcard, same
+   * "proven real, just unset" signal as every other field this project has
+   * added on that basis — see TallyVoucher.priceLevel's precedent) sitting
+   * in the same BASIC-prefixed export-details field cluster as the
+   * already-wired transporterName/finalDestination (BASICSHIPPEDBY,
+   * BASICFINALDESTINATION, BASICPORTOFLOADING, …). Confirmed empty on every
+   * one of 214 real vouchers sampled on 2026-04-01 — this company doesn't
+   * use it on Sales vouchers — but genuinely real, not guessed, and will
+   * populate correctly the moment a voucher actually sets it.
+   */
+  dispatchDocNumber?: string | null;
+  /**
+   * EFFECTIVEDATE — Tally's "Effective Date" row, distinct from the
+   * voucher's own `date`. Added 2026-11-19, VERIFIED live against two real
+   * vouchers (AJP IMPEX PRIVATE LIMITED (From 25 )): populated on both
+   * ("20260501" on the Purchase voucher, "20260401" on the Credit Note —
+   * matching each voucher's own date on these two samples, but a genuinely
+   * separate, independently-settable field, not an echo).
+   */
+  effectiveDate?: string | null;
+  /**
+   * REFERENCEDATE — pairs with the already-fetched flat `reference` field.
+   * Added 2026-11-19, VERIFIED live: populated on both real samples, and
+   * genuinely independent of the voucher's own date on the Credit Note
+   * sample ("20250331" vs. that voucher's own date "20260401"), confirming
+   * this is a real second field, not an echo.
+   */
+  referenceDate?: string | null;
+  /**
+   * PARTYMAILINGNAME/PARTYPINCODE/STATENAME — the PARTY's own mailing
+   * details (distinct from buyerName/buyerAddress and the consignee*
+   * fields already above, which are the ship-to/bill-to overrides). Added
+   * 2026-11-19, VERIFIED live: populated on both real samples
+   * ("RAYJON ENTERPRISES"/"122004"/"Haryana" on the Purchase voucher;
+   * "Cargo Flash Infotech Pvt Ltd"/"110001"/"Delhi" on the Credit Note) —
+   * this project's answer to a user-supplied "Party Details (All)"
+   * checklist item.
+   */
+  partyMailingName?: string | null;
+  partyPincode?: string | null;
+  partyState?: string | null;
+  /**
+   * "Supplier Invoice No." (Purchase)/"Reference No." (Credit Note) — a
+   * user-supplied field checklist for this project listed these as
+   * separate items from the already-fetched `reference` field above, but
+   * VERIFIED live 2026-11-19 they are the SAME field: the real Purchase
+   * voucher's `reference` value ("RY/26-27/67") is exactly what that
+   * voucher's own "Supplier Invoice No." row shows in Tally. A distinct
+   * "Other Reference" field (also in that checklist) was searched for
+   * exhaustively across this voucher's entire native field set
+   * (NATIVEMETHOD=*, 729+ tags) — no second reference-shaped tag exists
+   * anywhere. Tally shows this one field under a different, context-
+   * dependent label per voucher type/configuration; it is not a gap.
+   *
+   * Import Details cluster (billOfEntryNumber/billOfEntryDate/portCode/
+   * placeOfReceiptByShipper/portOfLoading/portOfDischarge/
+   * vesselFlightNumber/countryOfDestination) added 2026-11-19 — CONFIRMED
+   * REAL via a full NATIVEMETHOD=* dump of both real sampled vouchers (no
+   * separate dotted FETCH needed — plain top-level scalars), but EMPTY on
+   * both (neither is an import transaction) — same "real field, sparse
+   * real-world sample" category as several already-shipped fields
+   * elsewhere in this file. Two names corrected an earlier best-effort
+   * guess: the real fields are BASICSHIPVESSELNO (not a guessed
+   * BASICVESSELFLIGHTNO) and BASICDESTINATIONCOUNTRY (not a guessed
+   * BASICCOUNTRYOFDESTINATION); the rest were guessed correctly.
+   */
+  billOfEntryNumber?: string | null;
+  billOfEntryDate?: string | null;
+  portCode?: string | null;
+  placeOfReceiptByShipper?: string | null;
+  portOfLoading?: string | null;
+  portOfDischarge?: string | null;
+  vesselFlightNumber?: string | null;
+  countryOfDestination?: string | null;
+  /**
+   * CARRIERNAME — "Carrier Name/Agent". Added 2026-11-19, confirmed real
+   * via NATIVEMETHOD=* (a DIFFERENT, also-real field from BASICSHIPPEDBY,
+   * Tally's separate "Shipped By" row) — empty on both real samples
+   * (neither voucher uses a named carrier), same sparse-sample caveat as
+   * the Import Details cluster above.
+   */
+  carrierNameAgent?: string | null;
+  /**
+   * LORRYRECPTNO/BILLOFLADINGNO/BILLOFLADINGDATE — "Bill of Lading/LR-RR
+   * No." (LORRYRECPTNO is the LR-RR half). Added 2026-11-19, confirmed
+   * real via NATIVEMETHOD=*, empty on both real samples.
+   */
+  lorryReceiptNumber?: string | null;
+  billOfLadingNumber?: string | null;
+  billOfLadingDate?: string | null;
+  /**
+   * ISEWAYBILLAPPLICABLE/ISEWAYBILLEXCLUDED — "e-Way Bill Applicability".
+   * Added 2026-11-19, VERIFIED live and POPULATED ("No"/"No" on both real
+   * samples — a real, meaningful value, not blank) — the best native
+   * signal found for this. The deeper EWAYBILLDETAILS.LIST (number/date/
+   * distance/vehicle) remains unresolved: the container is real but was
+   * empty on both samples (neither voucher has an actual e-way bill
+   * generated) — needs a populated real example to verify its sub-field
+   * names, not guessed here.
+   */
+  eWayBillApplicable?: boolean | null;
+  eWayBillExcluded?: boolean | null;
+  /**
+   * GSTSUPPLYTYPE — "Type of Supply Details" (Goods/Services/Capital
+   * Goods). Added 2026-11-19, confirmed real via NATIVEMETHOD=*, empty on
+   * both real samples — not yet independently confirmed with a non-blank
+   * value.
+   */
+  gstSupplyType?: string | null;
+  /**
+   * TCSADJUSTMENTTYPE — "TCS details". Added 2026-11-19, confirmed real
+   * via NATIVEMETHOD=*, empty on both real samples (neither voucher has a
+   * TCS entry) — not yet independently confirmed with a non-blank value.
+   * TCS itself is otherwise only inferred downstream by pattern-matching
+   * ledger names (see voucher-tax.shared.ts's TCS_LEDGER_PATTERN); no
+   * dedicated native TCS rate/section structure was found on the voucher
+   * (a master-level search already failed too — see
+   * EnvelopeBuilder.buildLedgersRequest's doc comment).
+   */
+  tcsAdjustmentType?: string | null;
+  /**
+   * GSTNOTEXPORTED — the best native signal found for Tally's displayed
+   * "GST Status" (e.g. "Exported"). Added 2026-11-19, VERIFIED live and
+   * POPULATED ("No" on both real samples, i.e. both HAVE been exported — a
+   * real, meaningful value). Note the flipped sense: false means "has been
+   * exported". A wider cluster of ~20 VCHGSTSTATUSIS-prefixed/
+   * VCHSTATUSIS-prefixed boolean flags also exists and is also populated,
+   * but no single flag or combination was confirmed (from just two
+   * samples, both with an identical flag pattern) to reliably reconstruct
+   * Tally's exact displayed label — not wired here to avoid shipping an
+   * unverified synthesis rule.
+   *
+   * NOT found despite the same full-field live search and explicitly NOT
+   * wired: Mode/Term of Payment, Terms of Delivery (both already confirmed
+   * absent for Sales vouchers specifically by invoice.mapper.ts; now also
+   * independently confirmed absent for Purchase/Credit Note), "Counter
+   * Party Return Signing Status". Original Invoice No./Date (Credit Note):
+   * NOT the top-level ORIGINALVCHNUMBER/ORIGINALVCHDATE tags (confirmed
+   * wrong — blank on the real sampled Credit Note) — see
+   * TallyLedgerEntry.billAllocations' doc comment for where this actually
+   * comes from instead (an "Agst Ref" bill allocation's own name). Batch
+   * manufacturing/expiry dates: tried explicit `.BatchAllocations.MfgDate`/
+   * `.ExpiryDate` FETCHes — neither tag came back at all (not even empty),
+   * the "wrong path entirely" signal this project uses elsewhere to tell a
+   * bad dotted-FETCH name from a right-but-unpopulated one — needs a real
+   * expiry-tracked batch (the sampled "Primary Batch" is Tally's generic
+   * auto-created fallback) to find the right name.
+   */
+  gstNotExported?: boolean | null;
+  /**
+   * COSTCENTRENAME — a simple, single voucher-wide Cost Centre/Class
+   * (distinct from the per-ledger-entry COSTTRACKALLOCATIONS.LIST
+   * mechanism — see TallyLedgerEntry's floating doc comment). Added
+   * 2026-11-19, corrected an initial oversight: confirmed real via
+   * NATIVEMETHOD=* on both live samples but left unwired in the first
+   * pass of this change — empty on both (neither voucher has one set).
+   */
+  costCentreName?: string | null;
+  /**
+   * ADDRESS.LIST at the voucher's own top level — the PARTY's own mailing
+   * address (distinct from buyerAddress/consigneeName.../
+   * dispatchFromAddress above, which are explicit ship-to/bill-to
+   * overrides). Added 2026-11-19, corrected an initial oversight: this
+   * exact tag/shape (same `<ADDRESS.LIST><ADDRESS>...` shape as a Ledger's
+   * own address, read via the same readAddressList) was confirmed present
+   * via NATIVEMETHOD=* on both live samples but left unwired in the first
+   * pass of this change. Answers a user-supplied "Party Details (All)"
+   * checklist item.
+   */
+  partyAddress?: string | null;
+  /** CONSIGNEECITY — completes the already-wired consigneeName/Gstin/
+   *  State/Pincode/Country cluster for "Consignee Details (All)". Added
+   *  2026-11-19, confirmed real via NATIVEMETHOD=*. */
+  consigneeCity?: string | null;
+  /**
+   * BASICORDERREF — RESOLVED 2026-11-20 as the real, separate "Other
+   * Reference" a user-supplied field checklist listed as its own item
+   * distinct from reference/referenceDate ("Reference No."/"Supplier
+   * Invoice No."). An earlier pass concluded no such second field existed
+   * (an exhaustive name search for anything containing "OTHER" or
+   * "REFERENCE" came up empty) — wrong:
+   * the real field is internally named for "Order Reference" even though
+   * it's used as a general free-text reference, confirmed by a real,
+   * populated, non-order-shaped value on a real voucher (Invoice
+   * AJP/26-27/165): "Invoice for the Month of March 26" — a sentence, not
+   * an order number — on a voucher whose own `reference` is genuinely
+   * blank, proving these are two independent fields. Found via a server-
+   * side-filtered recon (`$BASICORDERREF <> ""`) across this company's
+   * entire connected period, not a guess.
+   */
+  otherReference?: string | null;
+  /**
+   * PARTYORDERNO/PARTYORDERDATE — found in the same recon pass as
+   * otherReference above; real, self-descriptive fields (distinct from
+   * buyerOrderNumber/buyerOrderDate, which come from InvoiceOrderList.List)
+   * but blank on every real voucher sampled so far.
+   */
+  partyOrderNumber?: string | null;
+  partyOrderDate?: string | null;
+  /**
+   * SHIPPINGBILLNO/SHIPPINGBILLDATE — added 2026-11-24 for a user-supplied
+   * Debit Note field checklist's "Shipping Bill No" item. VERIFIED real
+   * (present under a full NATIVEMETHOD=* dump, not absent) on all 12 real
+   * Debit Notes sampled for May 2026 on AJP IMPEX PRIVATE LIMITED (From
+   * 25 ), including DN/26-27/5 — but empty on every one of them, same
+   * "real field, sparse real-world data" category as billOfEntryNumber/
+   * portOfLoading above: this company's Debit Notes are domestic, not
+   * export shipments, so this field genuinely has nothing to show here.
+   */
+  shippingBillNumber?: string | null;
+  shippingBillDate?: string | null;
 }
 
 /** Envelope-level metadata Tally returns alongside data (line/error counts). */

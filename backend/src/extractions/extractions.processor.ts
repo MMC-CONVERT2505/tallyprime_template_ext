@@ -6,8 +6,12 @@ import { Job } from 'bullmq';
 import Redis from 'ioredis';
 import { ExtractionConfig, TallyConfig } from '../config/configuration';
 import { PrismaService } from '../database/prisma.service';
+import { flattenAdditionalAddressesInRawRows } from '../excel/additional-address-columns.util';
 import { TallyTunnelGateway } from '../gateway/tally-tunnel.gateway';
 import { GroupHierarchyResolver } from '../mapping/group-hierarchy.resolver';
+import { InvoiceMapper } from '../mapping/invoice.mapper';
+import { buildStockItemIndex } from '../mapping/voucher-line.shared';
+import { VoucherTypeHierarchyResolver } from '../mapping/voucher-type-hierarchy.resolver';
 import { NotificationsService } from '../notifications/notifications.service';
 import { REDIS_CLIENT } from '../redis/redis.module';
 import { MasterExtractionService } from '../tally/extraction/master-extraction.service';
@@ -17,8 +21,10 @@ import { dispatchExtraction } from '../tally/extraction-dispatch';
 import { estimateVouchersTimeoutMs } from '../tally/voucher-timeout-estimate';
 import {
   DerivedLedgerType,
+  DerivedVoucherType,
   ExtractableType,
   isDerivedLedgerType,
+  isDerivedVoucherType,
   toTunnelAction,
 } from './extraction-action.map';
 import { ExtractionJobData } from './extraction-job-data.interface';
@@ -227,6 +233,20 @@ export class ExtractionsProcessor extends WorkerHost {
       return this.dispatchDerivedLedgers(data.type, data.payload, data.extractionJobId);
     }
 
+    // INVOICE — same idea, derived from Vouchers+VoucherTypes+StockItems
+    // instead of Ledgers+Groups. See isDerivedVoucherType's doc comment.
+    if (isDerivedVoucherType(data.type)) {
+      if (data.mode === 'agent') {
+        throw new BadRequestException(
+          `${data.type} is derived from Vouchers+VoucherTypes+StockItems (filtered and ` +
+            'reshaped, see dispatchDerivedVouchers), computed on this backend — not yet ' +
+            'supported for agent-mediated/org-scoped extraction. Use the local Tally Direct ' +
+            'endpoint (POST /tally/jobs) instead.',
+        );
+      }
+      return this.dispatchDerivedVouchers(data.type, data.payload, data.extractionJobId);
+    }
+
     const action = toTunnelAction(data.type);
     if (data.mode === 'agent') {
       // extractionJobId is the same across every BullMQ retry of this job —
@@ -295,6 +315,16 @@ export class ExtractionsProcessor extends WorkerHost {
    * threads through to getLedgers so this job's own row (not a second,
    * invisible one) shows live "batch N/M" progress — same reasoning as the
    * plain 'ledgers' dispatch case below.
+   *
+   * CUSTOMER/VENDOR additionally run their filtered ledgers through
+   * flattenAdditionalAddressesInRawRows before returning — added 2026-11-21
+   * at explicit request: this is the single place the job's RESULT (what
+   * both the Tally Direct table preview and the "Download Excel" button for
+   * these two functions read from — see jobExcel's own call to the same
+   * util, now a no-op once this already ran) gets built, so flattening here
+   * is the one change that reaches both. COA deliberately keeps the raw
+   * `additionalAddresses` array untouched for now — not in scope, per the
+   * request that named only the Vendor/Customer functions.
    */
   private async dispatchDerivedLedgers(
     type: DerivedLedgerType,
@@ -316,7 +346,62 @@ export class ExtractionsProcessor extends WorkerHost {
     }
     const resolver = new GroupHierarchyResolver(groups);
     const standardGroup = ExtractionsProcessor.STANDARD_GROUP_BY_TYPE[type];
-    return ledgers.filter((l) => resolver.resolveToStandardGroup(l.parent) === standardGroup);
+    const filtered = ledgers.filter((l) => resolver.resolveToStandardGroup(l.parent) === standardGroup);
+    return flattenAdditionalAddressesInRawRows(
+      filtered as unknown as Array<Record<string, unknown>>,
+    );
+  }
+
+  /** The RESERVEDNAME a real voucher type's parent chain must resolve to —
+   *  same literal 'Sales' Full Sync's own VOUCHER_TYPE_BY_ENTITY.INVOICE
+   *  uses (full-sync-mapping.service.ts), kept as a separate literal here
+   *  rather than importing that private const, same way
+   *  STANDARD_GROUP_BY_TYPE above hardcodes its own standard-group names. */
+  private static readonly RESERVED_BEHAVIOR_BY_TYPE: Record<DerivedVoucherType, string> = {
+    [ExtractionType.INVOICE]: 'Sales',
+  };
+
+  /**
+   * INVOICE — fetches VoucherTypes then every Voucher in the requested
+   * range (SEQUENTIALLY, same one-request-at-a-time reasoning as
+   * dispatchDerivedLedgers), keeps only the ones whose VoucherTypeName
+   * resolves (via VoucherTypeHierarchyResolver, walking the real Parent
+   * chain to its RESERVEDNAME) to 'Sales' — the fix for a renamed/variant
+   * voucher type (e.g. "Invoice", "TAX INVOICE") otherwise being missed by
+   * a literal name match, see VoucherTypeHierarchyResolver's doc comment —
+   * then fetches StockItems and reshapes with the SAME InvoiceMapper Full
+   * Sync's doMapAll uses, so Tally Direct's own Invoice export can never
+   * silently drift from the Full Sync one. Unlike Full Sync (which already
+   * has every voucher type bucketed into its own Redis snapshot from an
+   * earlier VOUCHER_TYPES/VOUCHERS fetch), there's no manifest of "real
+   * type names actually present" to filter by up front — fetching every
+   * voucher in range unfiltered and filtering client-side by resolved
+   * reservedName avoids needing one.
+   */
+  private async dispatchDerivedVouchers(
+    type: DerivedVoucherType,
+    payload: Record<string, unknown>,
+    externalJobId: string,
+  ): Promise<unknown> {
+    const company = payload.company as string | undefined;
+    const from = payload.from as string | undefined;
+    const to = payload.to as string | undefined;
+
+    const voucherTypes = await this.masters.getVoucherTypes(company);
+    const resolver = new VoucherTypeHierarchyResolver(voucherTypes);
+    const vouchers = await this.transactions.getVouchers(
+      { company, from, to },
+      undefined,
+      externalJobId,
+    );
+    const reservedBehavior = ExtractionsProcessor.RESERVED_BEHAVIOR_BY_TYPE[type];
+    const matching = vouchers.filter(
+      (v) => resolver.resolveReservedBehavior(v.voucherType) === reservedBehavior,
+    );
+
+    const stockItems = await this.masters.getStockItems(company);
+    const itemIndex = buildStockItemIndex(stockItems);
+    return new InvoiceMapper(itemIndex).toInvoiceRows(matching);
   }
 
   /**

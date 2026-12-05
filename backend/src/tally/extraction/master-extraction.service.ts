@@ -334,22 +334,22 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
           // the first ancestor's own REAL gstRateDetails; only derives a
           // synthetic CGST/SGST/IGST split (Cess deliberately omitted) from
           // the report's single combined rate once the chain is exhausted.
-          const effectiveGstRateDetails =
-            this.resolveUpStockGroupChain<TallyGstRateDetail[]>(
-              g.name,
-              byName,
-              (group) => (group.gstRateDetails.length > 0 ? group.gstRateDetails : null),
-              (name) => {
-                const rate = resolvedGst.get(name)?.rate ?? null;
-                if (rate === null) return null;
-                const half = rate / 2;
-                return [
-                  { dutyHead: 'CGST', rate: half },
-                  { dutyHead: 'SGST/UTGST', rate: half },
-                  { dutyHead: 'IGST', rate },
-                ];
-              },
-            ) ?? [];
+          const gstRateDetailsResolved = this.resolveUpStockGroupChain<TallyGstRateDetail[]>(
+            g.name,
+            byName,
+            (group) => (group.gstRateDetails.length > 0 ? group.gstRateDetails : null),
+            (name) => {
+              const rate = resolvedGst.get(name)?.rate ?? null;
+              if (rate === null) return null;
+              const half = rate / 2;
+              return [
+                { dutyHead: 'CGST', rate: half },
+                { dutyHead: 'SGST/UTGST', rate: half },
+                { dutyHead: 'IGST', rate },
+              ];
+            },
+          );
+          const effectiveGstRateDetails = gstRateDetailsResolved?.value ?? [];
           // See TallyStockGroup.effectiveCgstRate's doc comment — the same
           // breakdown above, pulled into its own flat columns so a raw
           // Excel download shows readable "CGST Rate"/"SGST/UTGST Rate"/
@@ -361,26 +361,40 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
           // cover.
           const valuationTypeByDutyHead = (dutyHead: string) =>
             effectiveGstRateDetails.find((d) => d.dutyHead === dutyHead)?.valuationType ?? null;
+          const gstTaxabilityResolved = this.resolveUpStockGroupChain(
+            g.name,
+            byName,
+            (group) => group.gstTaxability,
+            (name) => resolvedGst.get(name)?.taxability ?? null,
+          );
+          const gstRateResolved = this.resolveUpStockGroupChain(
+            g.name,
+            byName,
+            (group) => group.gstRate,
+            (name) => resolvedGst.get(name)?.rate ?? null,
+          );
+          const hsnCodeResolved = this.resolveUpStockGroupChain(
+            g.name,
+            byName,
+            (group) => group.hsnCode,
+            (name) => resolvedGst.get(name)?.hsnCode ?? null,
+          );
           return {
             ...g,
-            effectiveGstTaxability: this.resolveUpStockGroupChain(
-              g.name,
-              byName,
-              (group) => group.gstTaxability,
-              (name) => resolvedGst.get(name)?.taxability ?? null,
-            ),
-            effectiveGstRate: this.resolveUpStockGroupChain(
-              g.name,
-              byName,
-              (group) => group.gstRate,
-              (name) => resolvedGst.get(name)?.rate ?? null,
-            ),
-            effectiveHsnCode: this.resolveUpStockGroupChain(
-              g.name,
-              byName,
-              (group) => group.hsnCode,
-              (name) => resolvedGst.get(name)?.hsnCode ?? null,
-            ),
+            effectiveGstTaxability: gstTaxabilityResolved?.value ?? null,
+            effectiveGstRate: gstRateResolved?.value ?? null,
+            effectiveHsnCode: hsnCodeResolved?.value ?? null,
+            // See TallyStockGroup.effectiveHsnSourceName/
+            // effectiveGstSourceName's doc comment. `source` is null (not
+            // the group's own name) when the group's OWN value resolved it
+            // — Tally's UI only shows this row at all when the top-level
+            // "HSN/SAC Details"/"GST Rate Details" selector itself already
+            // says "As per Company/Stock Group" (i.e. hsnSourceOfDetails/
+            // gstSourceOfDetails above, not this field).
+            effectiveHsnSourceName:
+              hsnCodeResolved && hsnCodeResolved.source !== g.name ? hsnCodeResolved.source : null,
+            effectiveGstSourceName:
+              gstRateResolved && gstRateResolved.source !== g.name ? gstRateResolved.source : null,
             effectiveGstRateDetails,
             effectiveCgstRate: rateByDutyHead('CGST'),
             effectiveSgstRate: rateByDutyHead('SGST/UTGST'),
@@ -414,21 +428,38 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
    * ancestor further down the chain should inherit, the same way Tally's UI
    * cascades it.
    */
+  /**
+   * Return shape changed 2026-11-18 from `T | null` to `{ value, source } |
+   * null` — `source` is the name of whichever ancestor (Stock Group, or the
+   * starting Stock Item itself when called from getStockItems) actually
+   * resolved the value. This is Tally's own "Source of details" row on the
+   * HSN/SAC Details/GST Rate Details screens — VERIFIED live this exact row
+   * exists (e.g. "Plastic" on Stock Item "Steel Dustbin", MasterID 6413,
+   * whose own HSN/SAC is blank but cascades from its parent Stock Group
+   * "Plastic") but is NOT exposed via TDL Collection or any discovered
+   * report (see TallyGroup.reverseChargeApplicable's doc comment for the
+   * exhaustive search that already concluded this for a Stock Group's own
+   * cascade). Rather than give up a second time, this COMPUTES the
+   * equivalent: `source` is simply which node's `ownValue`/`reportValue`
+   * this walk actually used, which is already exactly the information
+   * needed — Tally's UI isn't reading an extra hidden field either, it's
+   * display logic over the identical cascade this method already performs.
+   */
   private resolveUpStockGroupChain<T>(
     startName: string,
     byName: Map<string, TallyStockGroup>,
     ownValue: (group: TallyStockGroup) => T | null | undefined,
     reportValue: (name: string) => T | null,
-  ): T | null {
+  ): { value: T; source: string } | null {
     let current: string | null = startName;
     const seen = new Set<string>();
     while (current && !seen.has(current)) {
       seen.add(current);
       const group = byName.get(current);
       const own = group ? (ownValue(group) ?? null) : null;
-      if (own !== null) return own;
+      if (own !== null) return { value: own, source: current };
       const fromReport = reportValue(current);
-      if (fromReport !== null) return fromReport;
+      if (fromReport !== null) return { value: fromReport, source: current };
       current = group?.parent ?? null;
     }
     return null;
@@ -587,23 +618,95 @@ export class MasterExtractionService extends TallyExtractionServiceBase {
         // TallyStockItem.effectiveGstTaxability's doc comment and
         // getStockGroups' identical use of this same report/method.
         const resolvedGst = await this.fetchGstRateSetupReport(resolved);
+        // See TallyStockItem.effectiveHsnSourceName's doc comment for the
+        // live bug this fixes: the two checks above (the item's own value,
+        // then the GST Rate Setup report keyed by the ITEM's own name) never
+        // walked into the item's PARENT STOCK GROUP chain at all — so an
+        // item that inherits from its group (the common case: "HSN/SAC
+        // Details: As per Company/Stock Group" in Tally's own UI) came back
+        // null whenever that item's own name also wasn't one of the ~1330
+        // (of ~5492) real masters the report happens to cover. VERIFIED
+        // live on Stock Item "Steel Dustbin" (MasterID 6413): own hsnCode
+        // null, not in the report by its own name either, yet its parent
+        // Stock Group "Plastic" resolves HSN "3923" — exactly what Tally's
+        // UI shows and this project was silently dropping. A lightweight,
+        // best-effort raw Stock Groups fetch (same bypass-the-full-wrapper
+        // pattern as enrichLedgersWithUnder) reuses the SAME
+        // resolveUpStockGroupChain walk getStockGroups already proves
+        // correct, started from each item's own `parent` instead of a
+        // group's own name.
+        let groupsByName = new Map<string, TallyStockGroup>();
+        try {
+          const groupsXml = this.builder.buildStockGroupsRequest(resolved);
+          const groupsRaw = await this.connector.post(groupsXml, { signal, retries: 0 });
+          const groups = this.parser.mapStockGroups(groupsRaw);
+          groupsByName = new Map(groups.map((g) => [g.name, g]));
+        } catch (err) {
+          this.logger.warn(
+            `Stock Items for "${resolved}": could not fetch Stock Groups for the parent-chain ` +
+              `GST/HSN cascade (${err instanceof Error ? err.message : String(err)}) — falling ` +
+              'back to each item\'s own value/report lookup only, same as before this fix.',
+          );
+        }
         return items.map((item) => {
-          const effectiveGstRate = item.gstRate ?? resolvedGst.get(item.name)?.rate ?? null;
+          const ownGstRate = item.gstRate ?? resolvedGst.get(item.name)?.rate ?? null;
+          const ownGstTaxability = item.gstTaxability ?? resolvedGst.get(item.name)?.taxability ?? null;
+          const ownHsnCode = item.hsnCode ?? resolvedGst.get(item.name)?.hsnCode ?? null;
+
+          const groupGstTaxability =
+            ownGstTaxability === null && item.parent
+              ? this.resolveUpStockGroupChain(
+                  item.parent,
+                  groupsByName,
+                  (group) => group.gstTaxability,
+                  (name) => resolvedGst.get(name)?.taxability ?? null,
+                )
+              : null;
+          const groupGstRate =
+            ownGstRate === null && item.parent
+              ? this.resolveUpStockGroupChain(
+                  item.parent,
+                  groupsByName,
+                  (group) => group.gstRate,
+                  (name) => resolvedGst.get(name)?.rate ?? null,
+                )
+              : null;
+          const groupHsnCode =
+            ownHsnCode === null && item.parent
+              ? this.resolveUpStockGroupChain(
+                  item.parent,
+                  groupsByName,
+                  (group) => group.hsnCode,
+                  (name) => resolvedGst.get(name)?.hsnCode ?? null,
+                )
+              : null;
+
+          const effectiveGstTaxability = ownGstTaxability ?? groupGstTaxability?.value ?? null;
+          const effectiveGstRate = ownGstRate ?? groupGstRate?.value ?? null;
+          const effectiveHsnCode = ownHsnCode ?? groupHsnCode?.value ?? null;
           // CGST/SGST/IGST backfill — TallyStockItem.effectiveCgstRate's doc
           // comment: the parser already flattens the item's OWN
           // gstRateDetails into these three columns; an item that inherits
           // its rate (no gstRateDetails of its own, only a resolved
-          // effectiveGstRate from the report) still deserves a sensible
-          // split rather than three blank columns — same CGST+SGST=IGST
-          // legal-equivalence this interface's gstRate doc comment already
-          // relies on, same half-rate derivation already proven live for
-          // TallyStockGroup (getStockGroups' resolveUpStockGroupChain).
+          // effectiveGstRate from the report/group chain) still deserves a
+          // sensible split rather than three blank columns — same
+          // CGST+SGST=IGST legal-equivalence this interface's gstRate doc
+          // comment already relies on, same half-rate derivation already
+          // proven live for TallyStockGroup.
           const halfRate = effectiveGstRate !== null ? effectiveGstRate / 2 : null;
           return {
             ...item,
-            effectiveGstTaxability: item.gstTaxability ?? resolvedGst.get(item.name)?.taxability ?? null,
+            effectiveGstTaxability,
             effectiveGstRate,
-            effectiveHsnCode: item.hsnCode ?? resolvedGst.get(item.name)?.hsnCode ?? null,
+            effectiveHsnCode,
+            // See TallyStockItem.effectiveHsnSourceName/
+            // effectiveGstSourceName's doc comment — the Stock Group that
+            // actually provided the value, null when it was the item's own
+            // (matches Tally's UI only showing this "Source of details" row
+            // once the top-level selector already says "As per Company/
+            // Stock Group").
+            effectiveHsnSourceName: ownHsnCode === null ? (groupHsnCode?.source ?? null) : null,
+            effectiveGstSourceName: ownGstRate === null ? (groupGstRate?.source ?? null) : null,
             effectiveCgstRate: item.effectiveCgstRate ?? halfRate,
             effectiveSgstRate: item.effectiveSgstRate ?? halfRate,
             effectiveIgstRate: item.effectiveIgstRate ?? effectiveGstRate,

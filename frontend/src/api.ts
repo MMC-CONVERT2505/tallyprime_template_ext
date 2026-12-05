@@ -158,8 +158,167 @@ export type ExtractableType =
   // Ledgers-fetch's worth of time instead of the ~8 minute full sync.
   | 'COA'
   | 'CUSTOMER'
-  | 'VENDOR';
+  | 'VENDOR'
+  // Added 2026-11-17 — same DERIVED shape as COA/CUSTOMER/VENDOR above, but
+  // sourced from Vouchers+VoucherTypes+StockItems instead of Ledgers+Groups,
+  // and genuinely Zoho-shaped (ZohoInvoiceRow, not raw TallyVoucher fields):
+  // every real Sales-type voucher (resolved via RESERVEDNAME, so a renamed
+  // "Invoice" type is included), reshaped by the SAME InvoiceMapper Full
+  // Sync uses. Lets Tally Direct produce the real Invoice.xlsx without
+  // requiring a Full Sync run first.
+  | 'INVOICE';
 export type MasterType = 'COMPANIES' | 'LEDGERS' | 'STOCK_ITEMS' | 'GROUPS' | 'COST_CENTRES';
+
+/**
+ * Mirrors backend/src/tally/interfaces/tally.interfaces.ts's TallyLedgerEntry/
+ * TallyInventoryEntry/TallyVoucher — added 2026-11-19 so the VOUCHERS job
+ * result is typed instead of `unknown[]` (see VoucherResultView.tsx, the
+ * component that actually needed this to flatten ledgerEntries/
+ * inventoryEntries/billAllocations into readable tables instead of the
+ * generic ResultView's collapsed-JSON-blob rendering). Field-name/type only —
+ * see the backend interface for the full live-verification doc comments
+ * behind each one; not duplicated here to avoid two copies drifting apart.
+ * Every field optional/nullable, matching the backend's own "a field a real
+ * voucher simply doesn't have is absent/null, never fabricated" convention.
+ */
+/**
+ * Minimal shape needed to join HSN/SAC/GST Rate/Type of Supply onto a
+ * voucher's inventory lines (see VoucherResultView.tsx) — the backend's own
+ * TallyStockItem interface has many more fields; only the ones this join
+ * actually reads are duplicated here.
+ */
+export interface TallyStockItem {
+  name: string;
+  hsnCode?: string | null;
+  gstRate?: number | null;
+  gstTaxability?: string | null;
+  typeOfSupply?: string | null;
+}
+
+export interface TallyBillAllocation {
+  name: string | null;
+  amount: number | null;
+  billType: string | null;
+  billCreditPeriodDays: number | null;
+}
+
+export interface TallyLedgerEntry {
+  ledgerName: string;
+  amount: number | null;
+  isDeemedPositive: boolean | null;
+  isDebit: boolean | null;
+  billCreditPeriodDays: number | null;
+  billAllocations?: TallyBillAllocation[];
+  gstOverrideClassification?: string | null;
+  gstIneligibleItc?: boolean | null;
+  narration?: string | null;
+}
+
+export interface TallyInventoryEntry {
+  stockItemName: string;
+  quantity: number | null;
+  rate: number | null;
+  amount: number | null;
+  discountPercent: number | null;
+  accountLedgerName: string | null;
+  gstOverrideClassification?: string | null;
+  gstIneligibleItc?: boolean | null;
+  rateUnit?: string | null;
+  godown?: string | null;
+  batchName?: string | null;
+  lineDescription?: string | null;
+}
+
+export interface TallyVoucher {
+  date: string | null;
+  voucherType: string | null;
+  voucherNumber: string | null;
+  partyLedgerName: string | null;
+  narration: string | null;
+  reference: string | null;
+  alterId: number | null;
+  ledgerEntries: TallyLedgerEntry[];
+  inventoryEntries: TallyInventoryEntry[];
+  partyGstin: string | null;
+  placeOfSupply: string | null;
+  partyGstRegistrationType?: string | null;
+  gstRegistration?: string | null;
+  currencyCode?: string | null;
+  exchangeRate?: number | null;
+  isReverseChargeApplicable?: boolean | null;
+  irn?: string | null;
+  irnAckNumber?: string | null;
+  irnAckDate?: string | null;
+  isIrnCancelled?: boolean | null;
+  irnCancelDate?: string | null;
+  irnCancelReason?: string | null;
+  irnCancelCode?: string | null;
+  priceLevel?: string | null;
+  buyerOrderNumber?: string | null;
+  buyerOrderDate?: string | null;
+  buyerName?: string | null;
+  buyerAddress?: string | null;
+  consigneeName?: string | null;
+  consigneeGstin?: string | null;
+  consigneeState?: string | null;
+  consigneePincode?: string | null;
+  consigneeCountry?: string | null;
+  dispatchFromName?: string | null;
+  dispatchFromAddress?: string | null;
+  dispatchFromState?: string | null;
+  dispatchFromPincode?: string | null;
+  dispatchFromPlace?: string | null;
+  transporterName?: string | null;
+  finalDestination?: string | null;
+  dueDateOfPayment?: string | null;
+  deliveryNoteNumber?: string | null;
+  deliveryNoteDate?: string | null;
+  dispatchDocNumber?: string | null;
+  effectiveDate?: string | null;
+  referenceDate?: string | null;
+  partyMailingName?: string | null;
+  partyPincode?: string | null;
+  partyState?: string | null;
+  billOfEntryNumber?: string | null;
+  billOfEntryDate?: string | null;
+  portCode?: string | null;
+  placeOfReceiptByShipper?: string | null;
+  portOfLoading?: string | null;
+  portOfDischarge?: string | null;
+  vesselFlightNumber?: string | null;
+  countryOfDestination?: string | null;
+  carrierNameAgent?: string | null;
+  lorryReceiptNumber?: string | null;
+  billOfLadingNumber?: string | null;
+  billOfLadingDate?: string | null;
+  eWayBillApplicable?: boolean | null;
+  eWayBillExcluded?: boolean | null;
+  gstSupplyType?: string | null;
+  tcsAdjustmentType?: string | null;
+  gstNotExported?: boolean | null;
+  costCentreName?: string | null;
+  partyAddress?: string | null;
+  consigneeCity?: string | null;
+  otherReference?: string | null;
+  partyOrderNumber?: string | null;
+  partyOrderDate?: string | null;
+  shippingBillNumber?: string | null;
+  shippingBillDate?: string | null;
+}
+
+/**
+ * Mirrors backend/src/tally/interfaces/tally.interfaces.ts's TallyVoucherType —
+ * added 2026-12-04 for VoucherFunctionCard's client-side reserved-behavior
+ * resolution (see voucherTypeResolver.ts). Only the fields that resolution
+ * needs (name/parent/reservedName), same "minimal shape duplicated, not the
+ * backend's full interface" convention as TallyStockItem above — alterId/
+ * masterId/numberingMethod/isDeemedPositive aren't read here.
+ */
+export interface TallyVoucherType {
+  name: string;
+  parent: string | null;
+  reservedName?: string | null;
+}
 
 /** Job types the backend can turn into a Zoho-import-ready Excel download —
  *  mirrors ExtractionsService.getExcelResult's supported types. VOUCHERS is

@@ -1,8 +1,11 @@
 import { BadRequestException, Inject, Injectable, Optional } from '@nestjs/common';
 import Redis from 'ioredis';
+import { flattenAdditionalAddressesInRawRows } from '../../excel/additional-address-columns.util';
 import { ExcelGeneratorService } from '../../excel/excel-generator.service';
 import { sanitizeSheetName } from '../../excel/sheet-name.util';
+import { buildVoucherDebugSheets } from '../../excel/voucher-debug-sheets.builder';
 import { ZipEntry, ZipService } from '../../excel/zip.service';
+import { TallyStockItem, TallyVoucher } from '../interfaces/tally.interfaces';
 import { ZOHO_ENTITIES, ZohoEntityKey, templatePathFor } from '../../mapping/zoho-entity.map';
 import { withLock } from '../../redis/lock.util';
 import { REDIS_CLIENT } from '../../redis/redis.module';
@@ -97,14 +100,46 @@ export class TallyFullSyncExportService {
     const rawEntityTypes = knownEntityTypes.filter(
       (type) => type !== 'COMPANY' && type !== 'VOUCHERS:ALL',
     );
+    // Fetched once, outside the loop — every VOUCHERS:<type> sheet below
+    // joins against the SAME cached STOCK_ITEMS snapshot (already fetched by
+    // this same full sync run) for HSN/SAC/GST Rate/Type of Supply, exactly
+    // like the Zoho-mapped Bill.xlsx/Invoice.xlsx already do via
+    // buildStockItemIndex — see buildVoucherDebugSheets' doc comment.
+    const stockItems =
+      (await this.fullSync.getEntitySnapshot<TallyStockItem[]>(company, 'STOCK_ITEMS')) ?? [];
     for (const entityType of rawEntityTypes) {
       const rows =
         (await this.fullSync.getEntitySnapshot<Array<Record<string, unknown>>>(
           company,
           entityType,
         )) ?? [];
-      const headers = rows.length > 0 ? this.deriveDynamicHeaders(rows) : NO_RECORDS_HEADER;
-      sheets.push({ name: this.uniqueSheetName(`RAW ${entityType}`, usedNames), headers, rows });
+      // VOUCHERS:<type> (e.g. VOUCHERS:Purchase, VOUCHERS:Credit Note) gets
+      // the same flat, one-row-per-inventory-line sheet as the single-job
+      // VOUCHERS Excel download (TallyController.jobExcel) — the generic
+      // one-row-per-voucher sheet below was collapsing every nested
+      // ledgerEntries/inventoryEntries/billAllocations array into an
+      // unreadable JSON blob, the same "bills not in multiple lines" defect
+      // this builder exists to fix. See voucher-debug-sheets.builder.ts.
+      if (entityType.startsWith('VOUCHERS:') && rows.length > 0) {
+        for (const voucherSheet of buildVoucherDebugSheets(
+          rows as unknown as TallyVoucher[],
+          stockItems,
+        )) {
+          sheets.push({
+            name: this.uniqueSheetName(`RAW ${entityType} - ${voucherSheet.name}`, usedNames),
+            headers: voucherSheet.headers,
+            rows: voucherSheet.rows,
+          });
+        }
+        continue;
+      }
+      // LEDGERS (and anything else carrying a TallyLedger-shaped
+      // additionalAddresses array — a no-op otherwise) gets the same
+      // separate-columns flattening as the single-job Excel download — see
+      // flattenAdditionalAddressesInRawRows' doc comment.
+      const flatRows = flattenAdditionalAddressesInRawRows(rows);
+      const headers = flatRows.length > 0 ? this.deriveDynamicHeaders(flatRows) : NO_RECORDS_HEADER;
+      sheets.push({ name: this.uniqueSheetName(`RAW ${entityType}`, usedNames), headers, rows: flatRows });
     }
     return sheets;
   }

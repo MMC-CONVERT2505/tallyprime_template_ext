@@ -24,6 +24,49 @@ function makeFakeRedis() {
   };
 }
 
+const MONTH_ABBR = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * Extracts the lower ($Date >=) bound from an outgoing VOUCHERS request's
+ * VoucherDateRangeFilter formula, as YYYYMMDD — EnvelopeBuilder.
+ * dateRangeFormula always embeds it as `$$Date:"D-Mon-YYYY"`.
+ */
+function requestedFromDate(xml: string): string {
+  const m = xml.match(/\$Date &gt;= \$\$Date:&quot;(\d{1,2})-([A-Za-z]{3})-(\d{4})&quot;/);
+  if (!m) throw new Error('requestedFromDate: no VoucherDateRangeFilter found in this request XML');
+  const [, day, monAbbr, year] = m;
+  const month = String(MONTH_ABBR.indexOf(monAbbr) + 1).padStart(2, '0');
+  return `${year}${month}${day.padStart(2, '0')}`;
+}
+
+/**
+ * A `connector.post` mock implementation that always answers with exactly
+ * one voucher dated to the OUTGOING request's own lower date bound (see
+ * requestedFromDate) — added 2026-11-24 alongside
+ * TransactionExtractionService.fetchVouchersSafely's empty-result retry
+ * (see EnvelopeBuilder.dateRangeFormula's doc comment for why that retry
+ * exists). Tests that are purely about chunk-size math, checkpoint
+ * resume/skip logic, retry/signal plumbing, or AlterID dedup — not about
+ * that retry itself, which has its own dedicated tests — use this so every
+ * chunk's mocked response always falls inside THAT chunk's own requested
+ * window, and the retry never fires and perturbs their call counts. Extra
+ * `fields` let a test still control voucher number/type/AlterID/etc.
+ * precisely; only DATE is ever auto-filled from the request.
+ */
+function respondMatchingRequestDate(fields: {
+  voucherNumber: string;
+  voucherType?: string;
+  alterId?: string;
+}) {
+  const { voucherNumber, voucherType = 'Sales', alterId } = fields;
+  return (xml: string) =>
+    Promise.resolve(
+      `<ENVELOPE><BODY><DATA><TALLYMESSAGE><VOUCHER VCHTYPE="${voucherType}"><DATE>${requestedFromDate(xml)}</DATE>` +
+        `<VOUCHERNUMBER>${voucherNumber}</VOUCHERNUMBER>${alterId ? `<ALTERID>${alterId}</ALTERID>` : ''}` +
+        '</VOUCHER></TALLYMESSAGE></DATA></BODY></ENVELOPE>',
+    );
+}
+
 describe('TransactionExtractionService', () => {
   // Large enough that no existing test's date range accidentally triggers
   // chunking — chunking behavior itself is covered by its own describe block
@@ -223,12 +266,17 @@ describe('TransactionExtractionService', () => {
     });
 
     it('does not coalesce requests for different date ranges', async () => {
+      // Both ranges include the fixture's own 20260401 voucher date — a
+      // range that genuinely excluded it would trigger
+      // TransactionExtractionService.fetchVouchersSafely's own empty-result
+      // retry (a different, deliberate behavior covered elsewhere), which
+      // isn't what this test is about.
       const connectorPost = jest.fn().mockResolvedValue(voucherXml('1'));
       const { service } = makeService({ connectorPost, voucherChunkDays: 7 });
 
       await Promise.all([
         service.getVouchers({ company: 'ABC Ltd', from: '20260401', to: '20260407' }),
-        service.getVouchers({ company: 'ABC Ltd', from: '20260408', to: '20260414' }),
+        service.getVouchers({ company: 'ABC Ltd', from: '20260401', to: '20260405' }),
       ]);
 
       expect(connectorPost).toHaveBeenCalledTimes(2);
@@ -399,20 +447,29 @@ describe('TransactionExtractionService', () => {
     // probe over the full range decides whether one request is safe, and if
     // not, how many chunks are needed and how wide each one should be — see
     // TransactionExtractionService.fetchVouchersChunked's doc comment.
-    function voucherXml(voucherNumber: string, voucherType = 'Sales'): string {
+    function voucherXml(voucherNumber: string, voucherType = 'Sales', date = '20260401'): string {
       return (
-        `<ENVELOPE><BODY><DATA><TALLYMESSAGE><VOUCHER VCHTYPE="${voucherType}"><DATE>20260401</DATE>` +
+        `<ENVELOPE><BODY><DATA><TALLYMESSAGE><VOUCHER VCHTYPE="${voucherType}"><DATE>${date}</DATE>` +
         `<VOUCHERNUMBER>${voucherNumber}</VOUCHERNUMBER></VOUCHER></TALLYMESSAGE></DATA></BODY></ENVELOPE>`
       );
     }
 
-    /** A probe response reporting `count` vouchers of `voucherType`, for
-     *  mocking `buildVoucherCountProbeRequest`'s result. */
-    function probeXml(count: number, voucherType = 'Sales'): string {
+    /**
+     * A probe response reporting `count` vouchers of `voucherType`, for
+     * mocking `buildVoucherCountProbeRequest`'s result. `date` defaults to
+     * the other fixtures' usual '20260401' but MUST be passed explicitly
+     * whenever a test's own requested [from, to] doesn't include that date —
+     * TransactionExtractionService.clipToDateRange (added 2026-11-24, see
+     * EnvelopeBuilder.dateRangeFormula's doc comment for why) now clips a
+     * probe's own result to the exact requested window before counting, so
+     * a fixture dated outside that window would otherwise measure as 0
+     * regardless of `count`.
+     */
+    function probeXml(count: number, voucherType = 'Sales', date = '20260401'): string {
       const messages = Array.from(
         { length: count },
         (_, i) =>
-          `<TALLYMESSAGE><VOUCHER VCHTYPE="${voucherType}"><DATE>20260401</DATE>` +
+          `<TALLYMESSAGE><VOUCHER VCHTYPE="${voucherType}"><DATE>${date}</DATE>` +
           `<VOUCHERNUMBER>P-${i}</VOUCHERNUMBER></VOUCHER></TALLYMESSAGE>`,
       ).join('');
       return `<ENVELOPE><BODY><DATA>${messages}</DATA></BODY></ENVELOPE>`;
@@ -445,10 +502,19 @@ describe('TransactionExtractionService', () => {
     });
 
     it('correctly reports zero records from a measured single-request fetch, not confused with a failure', async () => {
+      // A genuinely empty result (both the probe's own count AND the real
+      // fetch) also triggers fetchVouchersSafely's own widened retry EACH
+      // TIME (it can't tell "genuinely empty" apart from "hit Tally's
+      // partial-month $Date bug" without trying the wider window — see
+      // EnvelopeBuilder.dateRangeFormula's doc comment) — still empty on
+      // every attempt here, confirming the end-to-end answer correctly
+      // stays zero regardless.
       const connectorPost = jest
         .fn()
-        .mockResolvedValueOnce(probeXml(0))
-        .mockResolvedValueOnce('<ENVELOPE></ENVELOPE>');
+        .mockResolvedValueOnce(probeXml(0)) // count probe, original
+        .mockResolvedValueOnce('<ENVELOPE></ENVELOPE>') // count probe, widened retry
+        .mockResolvedValueOnce('<ENVELOPE></ENVELOPE>') // real fetch, original
+        .mockResolvedValueOnce('<ENVELOPE></ENVELOPE>'); // real fetch, widened retry
       const { service, connector } = makeService({
         connectorPost,
         voucherChunkDays: 7,
@@ -464,7 +530,7 @@ describe('TransactionExtractionService', () => {
 
       expect(result).toEqual([]);
       // Confirms it did NOT fall back to chunking after a genuine zero-record answer.
-      expect(connector.post).toHaveBeenCalledTimes(2);
+      expect(connector.post).toHaveBeenCalledTimes(4); // (probe + its retry) + (fetch + its retry)
     });
 
     it('applies dedup and the voucher-type filter to the measured single-request result too', async () => {
@@ -495,8 +561,8 @@ describe('TransactionExtractionService', () => {
     it('splits into adaptively-sized chunks based on the measured count when it exceeds voucherTargetRecordsPerChunk', async () => {
       const connectorPost = jest
         .fn()
-        .mockResolvedValueOnce(probeXml(6)) // -> ceil(6/2) = 3 chunks needed
-        .mockResolvedValue(voucherXml('1'));
+        .mockResolvedValueOnce(probeXml(6, 'Sales', '20260105')) // -> ceil(6/2) = 3 chunks needed
+        .mockImplementation(respondMatchingRequestDate({ voucherNumber: '1' }));
       const { service, connector, buildVouchersRequest } = makeService({
         connectorPost,
         voucherChunkDays: 7, // cap — not binding here (computed window is 4 days)
@@ -515,8 +581,8 @@ describe('TransactionExtractionService', () => {
     it('caps the adaptive chunk window at voucherChunkDays for an unevenly dense range', async () => {
       const connectorPost = jest
         .fn()
-        .mockResolvedValueOnce(probeXml(120)) // -> ceil(120/50) = 3 "needed" chunks
-        .mockResolvedValue(voucherXml('1'));
+        .mockResolvedValueOnce(probeXml(120, 'Sales', '20260115')) // -> ceil(120/50) = 3 "needed" chunks
+        .mockImplementation(respondMatchingRequestDate({ voucherNumber: '1' }));
       const { service, connector, buildVouchersRequest } = makeService({
         connectorPost,
         voucherChunkDays: 5, // cap — binding here (naive division would give 10-day windows)
@@ -535,9 +601,12 @@ describe('TransactionExtractionService', () => {
       const connectorPost = jest
         .fn()
         .mockRejectedValueOnce(new Error('Tally did not respond within 60000ms.'))
-        .mockResolvedValueOnce(voucherXml('1'))
-        .mockResolvedValueOnce(voucherXml('2'))
-        .mockResolvedValueOnce(voucherXml('3'));
+        // Each dated to fall inside its own chunk's window (401-407/408-414/
+        // 415-415) so fetchVouchersSafely's empty-result retry never fires —
+        // this test is about fixed-size chunking, not that retry behavior.
+        .mockResolvedValueOnce(voucherXml('1', 'Sales', '20260401'))
+        .mockResolvedValueOnce(voucherXml('2', 'Sales', '20260408'))
+        .mockResolvedValueOnce(voucherXml('3', 'Sales', '20260415'));
       const { service, buildVouchersRequest, connector } = makeService({
         connectorPost,
         voucherChunkDays: 7,
@@ -571,7 +640,11 @@ describe('TransactionExtractionService', () => {
     });
 
     it('does not attempt a count probe at all when the range already fits in one chunk', async () => {
-      const { service, buildVoucherCountProbeRequest, connector } = makeService({ voucherChunkDays: 7 });
+      const connectorPost = jest.fn().mockImplementation(respondMatchingRequestDate({ voucherNumber: '1' }));
+      const { service, buildVoucherCountProbeRequest, connector } = makeService({
+        connectorPost,
+        voucherChunkDays: 7,
+      });
 
       await service.getVouchers({ company: 'ABC Ltd', from: '20260401', to: '20260407' });
 
@@ -615,7 +688,8 @@ describe('TransactionExtractionService', () => {
     }
 
     it('stays a single request when the range fits within voucherChunkDays (no behavior change)', async () => {
-      const { service, buildVouchersRequest, connector } = makeService({ voucherChunkDays: 7 });
+      const connectorPost = jest.fn().mockImplementation(respondMatchingRequestDate({ voucherNumber: '1' }));
+      const { service, buildVouchersRequest, connector } = makeService({ connectorPost, voucherChunkDays: 7 });
 
       await service.getVouchers({ company: 'ABC Ltd', from: '20260401', to: '20260407' });
 
@@ -635,8 +709,18 @@ describe('TransactionExtractionService', () => {
       const leakedVoucherXml =
         '<ENVELOPE><BODY><DATA><TALLYMESSAGE><VOUCHER VCHTYPE="Journal"><DATE>20260401</DATE>' +
         '<VOUCHERNUMBER>TI2627-158</VOUCHERNUMBER><ALTERID>26137</ALTERID></VOUCHER></TALLYMESSAGE></DATA></BODY></ENVELOPE>';
-      // Same voucher (same AlterID) comes back from all 3 chunks — this is
+      // Same voucher (same AlterID, dated 20260401 — genuinely inside chunk
+      // 1's own 401-407 window only) comes back from all 3 chunks — this is
       // the real leak observed against a live TallyPrime instance.
+      // TransactionExtractionService.clipToDateRange (added 2026-11-24, see
+      // EnvelopeBuilder.dateRangeFormula's doc comment) now ALSO catches
+      // this: chunks 2/3's own copies get clipped out before they ever
+      // reach dedupeVouchers (their window doesn't contain 20260401), so
+      // only chunk 1's copy survives — the correct end result, now via two
+      // independent, overlapping safety nets rather than dedup alone. Each
+      // clipped-to-empty chunk also retries once widened (fetchVouchersSafely),
+      // still finding nothing in ITS OWN narrow window either — hence 6
+      // calls, not 3.
       const connectorPost = countProbeUnavailable().mockResolvedValue(leakedVoucherXml);
       const { service } = makeService({ connectorPost, voucherChunkDays: 7 });
 
@@ -646,7 +730,7 @@ describe('TransactionExtractionService', () => {
         to: '20260415', // 15 days -> 3 chunks
       });
 
-      expect(connectorPost).toHaveBeenCalledTimes(4); // 1 count probe (failed) + 3 chunks
+      expect(connectorPost).toHaveBeenCalledTimes(6); // 1 failed probe + chunk 1 (1 call) + chunks 2/3 (2 calls each: attempt + widened retry)
       expect(result).toHaveLength(1);
       expect(result[0]).toMatchObject({ voucherNumber: 'TI2627-158', alterId: 26137 });
     });
@@ -714,7 +798,9 @@ describe('TransactionExtractionService', () => {
 
     it('passes the signal through to every chunk request, with the configured voucherChunkRetries', async () => {
       const controller = new AbortController();
-      const connectorPost = countProbeUnavailable().mockResolvedValue(voucherXml('1'));
+      const connectorPost = countProbeUnavailable().mockImplementation(
+        respondMatchingRequestDate({ voucherNumber: '1' }),
+      );
       const { service, connector } = makeService({
         connectorPost,
         voucherChunkDays: 7,
@@ -761,9 +847,9 @@ describe('TransactionExtractionService', () => {
   });
 
   describe('resuming a crashed multi-chunk fetch via a Redis checkpoint', () => {
-    function voucherXml(voucherNumber: string): string {
+    function voucherXml(voucherNumber: string, date = '20260401'): string {
       return (
-        '<ENVELOPE><BODY><DATA><TALLYMESSAGE><VOUCHER VCHTYPE="Sales"><DATE>20260401</DATE>' +
+        `<ENVELOPE><BODY><DATA><TALLYMESSAGE><VOUCHER VCHTYPE="Sales"><DATE>${date}</DATE>` +
         `<VOUCHERNUMBER>${voucherNumber}</VOUCHERNUMBER><ALTERID>${voucherNumber}</ALTERID></VOUCHER></TALLYMESSAGE></DATA></BODY></ENVELOPE>`
       );
     }
@@ -802,7 +888,9 @@ describe('TransactionExtractionService', () => {
         JSON.stringify({ chunks, completedThrough: 2, results: alreadyFetched }),
       );
 
-      const connectorPost = countProbeUnavailable().mockResolvedValue(voucherXml('3'));
+      // Dated to fall inside chunk 3's own window (415-415) so
+      // fetchVouchersSafely's empty-result retry doesn't fire.
+      const connectorPost = countProbeUnavailable().mockResolvedValue(voucherXml('3', '20260415'));
       const { service, connector } = makeService({ connectorPost, voucherChunkDays: 7, redis });
 
       const result = await service.getVouchers({ company: 'ABC Ltd', from: '20260401', to: '20260415' });
@@ -839,7 +927,9 @@ describe('TransactionExtractionService', () => {
         JSON.stringify({ chunks: staleChunks, completedThrough: 1, results: [] }),
       );
 
-      const connectorPost = countProbeUnavailable().mockResolvedValue(voucherXml('1'));
+      const connectorPost = countProbeUnavailable().mockImplementation(
+        respondMatchingRequestDate({ voucherNumber: '1' }),
+      );
       const { service, connector } = makeService({ connectorPost, voucherChunkDays: 7, redis });
 
       await service.getVouchers({ company: 'ABC Ltd', from: '20260401', to: '20260415' });
@@ -858,7 +948,9 @@ describe('TransactionExtractionService', () => {
         JSON.stringify({ chunks, completedThrough: 2, results: [] }),
       );
 
-      const connectorPost = countProbeUnavailable().mockResolvedValue(voucherXml('1'));
+      const connectorPost = countProbeUnavailable().mockImplementation(
+        respondMatchingRequestDate({ voucherNumber: '1' }),
+      );
       const { service, connector } = makeService({ connectorPost, voucherChunkDays: 7, redis });
 
       await service.getVouchers({ company: 'ABC Ltd', from: '20260401', to: '20260415', voucherType: 'Sales' });

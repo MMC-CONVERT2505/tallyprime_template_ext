@@ -1,11 +1,12 @@
 import { TallyLedger } from '../tally/interfaces/tally.interfaces';
 import { GroupHierarchyResolver } from './group-hierarchy.resolver';
 import {
-  formatAdditionalAddresses,
   formatYesNo,
+  resolveDefaultWhatsAppNumber,
   resolveGstTreatment,
   resolveOpeningBalanceMagnitude,
   resolvePaymentTerms,
+  splitAdditionalAddresses,
   splitBillingAddress,
 } from './ledger-contact.shared';
 
@@ -89,7 +90,20 @@ export interface ZohoCustomerRow {
   Fax: string;
   'CC Email': string;
   'Default WhatsApp No': string;
-  'Additional Addresses': string;
+  /**
+   * Replaced the single combined "Additional Addresses" cell 2026-11-21 —
+   * each location field now gets its own column (see
+   * splitAdditionalAddresses' doc comment for the multi-entry-join
+   * convention); "Additional Address Contact Details" keeps the label/
+   * contact-person/phone/GSTIN/etc. data the old combined cell also carried,
+   * rather than discarding it.
+   */
+  'Additional Address': string;
+  'Additional City': string;
+  'Additional State': string;
+  'Additional Country': string;
+  'Additional Pincode': string;
+  'Additional Address Contact Details': string;
   'Is TDS Deductible': string;
   'TDS Deductee Type': string;
   'TDS Special Rate': number | '';
@@ -189,6 +203,7 @@ export class CustomerMapper {
   private toCustomerRow(ledger: TallyLedger): ZohoCustomerRow {
     const address = splitBillingAddress(ledger.billingAddress);
     const paymentTerms = resolvePaymentTerms(ledger.creditPeriod);
+    const additionalAddress = splitAdditionalAddresses(ledger.additionalAddresses);
     return {
       'Display Name': ledger.name,
       'Company Name': ledger.name,
@@ -220,8 +235,13 @@ export class CustomerMapper {
       'Master ID': ledger.masterId ?? '',
       Fax: ledger.fax ?? '',
       'CC Email': ledger.emailCc ?? '',
-      'Default WhatsApp No': ledger.defaultWhatsAppContactLabel ?? '',
-      'Additional Addresses': formatAdditionalAddresses(ledger.additionalAddresses),
+      'Default WhatsApp No': resolveDefaultWhatsAppNumber(ledger),
+      'Additional Address': additionalAddress.address,
+      'Additional City': additionalAddress.city,
+      'Additional State': additionalAddress.state,
+      'Additional Country': additionalAddress.country,
+      'Additional Pincode': additionalAddress.pincode,
+      'Additional Address Contact Details': additionalAddress.contactDetails,
       'Is TDS Deductible': formatYesNo(ledger.isTdsApplicable),
       'TDS Deductee Type': ledger.tdsDeducteeType ?? '',
       'TDS Special Rate': ledger.tdsSpecialRate ?? '',

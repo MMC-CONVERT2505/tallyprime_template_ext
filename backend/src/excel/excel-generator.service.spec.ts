@@ -146,5 +146,72 @@ describe('ExcelGeneratorService', () => {
       const sheet = workbook.getWorksheet('Empty')!;
       expect(sheet.rowCount).toBe(1);
     });
+
+    // Added 2026-11-18 — a real bug: a raw Tally Direct job's field can be
+    // an array/object (e.g. TallyLedger.additionalAddresses), and ExcelJS
+    // silently JSON.stringifies any such value handed to it as a cell,
+    // confirmed live producing an unreadable
+    // `[{"addressName":"Delhi Ncr","address":"Phase-III, 224,Okhla\n..."}]`
+    // blob in one cell. Flattened into the same readable-text convention
+    // this project already uses for the Zoho-shaped mappers.
+    it('flattens an array of plain objects into readable "key: value" text instead of a raw JSON blob', async () => {
+      const buffer = await service.buildDebugWorkbook([
+        {
+          name: 'RAW CUSTOMER',
+          headers: ['name', 'additionalAddresses'],
+          rows: [
+            {
+              name: 'RICO AUTO INDUSTRIES LTD.',
+              additionalAddresses: [
+                { addressName: 'Delhi Ncr', address: 'Phase-III, 224,Okhla' },
+                { addressName: 'Plot-5', address: 'Plot 5 | Sec-34' },
+              ],
+            },
+          ],
+        },
+      ]);
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
+      const sheet = workbook.getWorksheet('RAW CUSTOMER')!;
+      const cell = sheet.getRow(2).getCell(2).value;
+      expect(cell).toBe(
+        'addressName: Delhi Ncr, address: Phase-III, 224,Okhla; addressName: Plot-5, address: Plot 5 | Sec-34',
+      );
+      expect(typeof cell).toBe('string');
+      expect(cell).not.toContain('{');
+    });
+
+    it('joins an array of primitives with ", " and leaves an empty array blank', async () => {
+      const buffer = await service.buildDebugWorkbook([
+        {
+          name: 'RAW',
+          headers: ['tags', 'empty'],
+          rows: [{ tags: ['a', 'b', 'c'], empty: [] }],
+        },
+      ]);
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
+      const sheet = workbook.getWorksheet('RAW')!;
+      expect(sheet.getRow(2).getCell(1).value).toBe('a, b, c');
+      expect(sheet.getRow(2).getCell(2).value).toBe('');
+    });
+
+    it('leaves scalars, dates, and null untouched', async () => {
+      const date = new Date(Date.UTC(2026, 3, 1));
+      const buffer = await service.buildDebugWorkbook([
+        {
+          name: 'RAW',
+          headers: ['n', 'b', 'd', 'nullish'],
+          rows: [{ n: 42, b: true, d: date, nullish: null }],
+        },
+      ]);
+      const workbook = new ExcelJS.Workbook();
+      await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
+      const sheet = workbook.getWorksheet('RAW')!;
+      expect(sheet.getRow(2).getCell(1).value).toBe(42);
+      expect(sheet.getRow(2).getCell(2).value).toBe(true);
+      expect(sheet.getRow(2).getCell(3).value).toEqual(date);
+      expect(sheet.getRow(2).getCell(4).value).toBeNull();
+    });
   });
 });

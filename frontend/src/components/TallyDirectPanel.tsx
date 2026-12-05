@@ -1,12 +1,21 @@
-import { useEffect, useRef, useState } from 'react';
-import { ApiError, tallyApi, tallyJobsApi, type ExtractableType } from '../api';
+import { useMemo, useRef, useState } from 'react';
+import {
+  ApiError,
+  tallyApi,
+  tallyJobsApi,
+  type ExtractableType,
+  type TallyStockItem,
+  type TallyVoucher,
+  type TallyVoucherType,
+} from '../api';
 import { useSelectedCompany } from '../SelectedCompanyContext';
+import { VoucherTypeResolver } from '../voucherTypeResolver';
 import { ErrorBanner } from './JsonView';
 import { ResultView } from './ResultView';
+import { VoucherResultView } from './VoucherResultView';
+import { STANDARD_VOUCHER_FUNCTIONS, VoucherFunctionCard } from './VoucherFunctionCard';
 import { IconAlert, IconCheck, IconDatabase, IconDownload, IconExtract } from './Icons';
-import { saveBlob, Spinner } from './ui';
-
-const POLL_INTERVAL_MS = 2000;
+import { RunButton, saveBlob, Spinner, useTallyJob } from './ui';
 
 function useRunner<T>(fn: () => Promise<T>) {
   const [result, setResult] = useState<T | null>(null);
@@ -33,111 +42,6 @@ function useRunner<T>(fn: () => Promise<T>) {
     }
   };
   return { result, error, busy, run };
-}
-
-/**
- * Async counterpart of useRunner: queue via POST /tally/jobs instead of
- * blocking on the Tally call, poll until it settles, then fetch the result —
- * so a slow LEDGERS/VOUCHERS pull can't tie up this tab's fetch() the way it
- * used to (the exact 180s+ hangs this project hit against a slow/stuck
- * Tally). Same {result, error, busy, run} shape as useRunner, so the JSX
- * below barely changes.
- *
- * `run`'s returned promise resolves with the actual result once the job
- * reaches SUCCESS (or rejects on FAILED/a create-call error) — added
- * 2026-11-10 so the new "run every function" bulk orchestrator below can
- * `await` one function fully before starting the next (Tally serves one
- * request at a time, same reasoning as every batching/pacing decision
- * elsewhere in this project). Every existing per-card "Run" button already
- * discards this return value (`onClick={() => void x.run(...)}`), so making
- * it resolve later instead of immediately-on-queue is invisible to them.
- */
-function useTallyJob<T>(type: ExtractableType) {
-  const [result, setResult] = useState<T | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
-  // Kept alongside `result` so a "Download Excel" button can re-request this
-  // exact job's result as a spreadsheet (GET /tally/jobs/:id/excel) without
-  // re-running the extraction — added 2026-11-11.
-  const [jobId, setJobId] = useState<string | null>(null);
-  const pollTimer = useRef<number | null>(null);
-  // See useRunner's matching comment: `disabled={busy}` alone doesn't close
-  // the double-click race, and here the stakes are real — two concurrent
-  // LEDGERS/STOCK_ITEMS jobs both hitting Tally at once is exactly the kind
-  // of load that can wedge Tally's single-threaded HTTP server, not just
-  // waste a request.
-  const inFlight = useRef(false);
-
-  useEffect(() => {
-    return () => {
-      if (pollTimer.current) window.clearInterval(pollTimer.current);
-    };
-  }, []);
-
-  const run = (payload?: Record<string, unknown>): Promise<T> => {
-    if (inFlight.current) return Promise.reject(new Error(`${type} is already running.`));
-    inFlight.current = true;
-    const finish = () => {
-      inFlight.current = false;
-      setBusy(false);
-    };
-    if (pollTimer.current) window.clearInterval(pollTimer.current);
-    setBusy(true);
-    setError(null);
-    setResult(null);
-    setStatus(null);
-    setJobId(null);
-
-    return new Promise<T>((resolve, reject) => {
-      const fail = (message: string, err?: unknown) => {
-        if (pollTimer.current) window.clearInterval(pollTimer.current);
-        setError(message);
-        finish();
-        reject(err instanceof Error ? err : new Error(message));
-      };
-
-      tallyJobsApi
-        .create({ type, payload })
-        .then(({ id }) => {
-          setJobId(id);
-          setStatus('PENDING');
-
-          const poll = async () => {
-            try {
-              const job = await tallyJobsApi.status(id);
-              setStatus(job.status);
-              if (job.status === 'SUCCESS') {
-                if (pollTimer.current) window.clearInterval(pollTimer.current);
-                const value = (await tallyJobsApi.result(id)) as T;
-                setResult(value);
-                finish();
-                resolve(value);
-              } else if (job.status === 'FAILED') {
-                fail(job.error ?? 'Extraction failed.');
-              }
-            } catch (err) {
-              fail(err instanceof ApiError ? err.message : String(err), err);
-            }
-          };
-
-          void poll();
-          pollTimer.current = window.setInterval(() => void poll(), POLL_INTERVAL_MS);
-        })
-        .catch((err) => fail(err instanceof ApiError ? err.message : String(err), err));
-    });
-  };
-
-  return { result, error, busy, status, jobId, run };
-}
-
-function RunButton({ busy, status, onClick }: { busy: boolean; status?: string | null; onClick: () => void }) {
-  return (
-    <button onClick={onClick} disabled={busy} type="button">
-      {busy && <Spinner />}
-      {busy ? (status && status !== 'PENDING' ? `${status}…` : 'Queued…') : 'Run'}
-    </button>
-  );
 }
 
 /**
@@ -205,6 +109,12 @@ export function TallyDirectPanel() {
   const [periodScopeBalances, setPeriodScopeBalances] = useState(false);
   const [voucherType, setVoucherType] = useState('');
   const [reportName, setReportName] = useState('Trial Balance');
+  // 'tables' = the new voucher-aware Header/Ledger Entries/Inventory
+  // Entries view (VoucherResultView) that fixes "bills not appearing in
+  // multiple lines"; 'flat' delegates entirely to the generic ResultView
+  // (which has its own internal Table/Raw JSON toggle) for whoever wants
+  // the old one-row-per-voucher view or the untransformed payload.
+  const [voucherView, setVoucherView] = useState<'tables' | 'flat'>('tables');
 
   // Probe stays synchronous — it's already a fast, no-retry health check
   // (TALLY_PROBE_TIMEOUT_MS), not a long-running pull worth queuing.
@@ -212,10 +122,10 @@ export function TallyDirectPanel() {
 
   const companies = useTallyJob<unknown[]>('COMPANIES');
   const ledgers = useTallyJob<unknown[]>('LEDGERS');
-  const stockItems = useTallyJob<unknown[]>('STOCK_ITEMS');
+  const stockItems = useTallyJob<TallyStockItem[]>('STOCK_ITEMS');
   const groups = useTallyJob<unknown[]>('GROUPS');
   const costCentres = useTallyJob<unknown[]>('COST_CENTRES');
-  const vouchers = useTallyJob<unknown[]>('VOUCHERS');
+  const vouchers = useTallyJob<TallyVoucher[]>('VOUCHERS');
   const raw = useTallyJob<{ reportName: string; company: string | null; rawXml: string; bytes: number }>('RAW');
 
   // Added 2026-11-04 — the remaining standard master types, each runnable
@@ -228,7 +138,10 @@ export function TallyDirectPanel() {
   const currencies = useTallyJob<unknown[]>('CURRENCIES');
   const godowns = useTallyJob<unknown[]>('GODOWNS');
   const costCategories = useTallyJob<unknown[]>('COST_CATEGORIES');
-  const voucherTypes = useTallyJob<{ name: string }[]>('VOUCHER_TYPES');
+  // TallyVoucherType (not just {name}) — added 2026-12-04 so VoucherFunctionCard
+  // below can build a VoucherTypeResolver from this same result (name/parent/
+  // reservedName) instead of needing a second fetch.
+  const voucherTypes = useTallyJob<TallyVoucherType[]>('VOUCHER_TYPES');
 
   // Added 2026-11-13, reworked twice the same day — DERIVED from
   // Ledgers+Groups (fetched directly, then filtered or enriched), not a
@@ -242,12 +155,31 @@ export function TallyDirectPanel() {
   const customers = useTallyJob<Record<string, unknown>[]>('CUSTOMER');
   const vendors = useTallyJob<Record<string, unknown>[]>('VENDOR');
 
+  // Added 2026-11-17 — same DERIVED shape as COA/CUSTOMER/VENDOR above, but
+  // sourced from Vouchers+VoucherTypes+StockItems and genuinely Zoho-shaped
+  // (ZohoInvoiceRow, not raw TallyVoucher fields) — see api.ts's
+  // ExtractableType doc comment. The Excel download for this one job type
+  // is the REAL Invoice.xlsx template (backend's jobExcel special-cases
+  // INVOICE), not the generic debug sheet every other card gets.
+  const invoice = useTallyJob<Record<string, unknown>[]>('INVOICE');
+
   // Real voucher type NAMES for this exact company, once Voucher Types has
   // been run at least once — fed into the Vouchers card's <datalist> below
   // so picking one specific type (e.g. "TAX INVOICE", "Credit Note-1") is a
   // dropdown-style pick from what this company ACTUALLY has configured,
   // never a hardcoded guess (every company's voucher type names differ).
   const voucherTypeNames = (voucherTypes.result ?? []).map((v) => v.name);
+
+  // Added 2026-12-04 — see VoucherFunctionCard's own doc comment for why this
+  // resolves reserved behavior instead of matching literal type names.
+  // `resolverReady` is distinct from `voucherTypeResolver` being non-null so
+  // "haven't run Voucher Types yet" and "ran it, this company has zero
+  // configured types" render differently to the user.
+  const voucherTypeResolver = useMemo(
+    () => (voucherTypes.result ? new VoucherTypeResolver(voucherTypes.result) : null),
+    [voucherTypes.result],
+  );
+  const voucherTypesResolverReady = voucherTypes.result !== null;
 
   // ── Quick Extract: pick one function (or "all") and run it without
   // scrolling to its card — added 2026-11-10. Deliberately reuses these SAME
@@ -766,8 +698,115 @@ export function TallyDirectPanel() {
         {voucherTypeNames.length === 0 && (
           <p className="muted small">Run Voucher Types above first to pick from this company's real type names.</p>
         )}
+        {stockItems.result === null && (
+          <p className="muted small">
+            Run Stock Items above first to see HSN/SAC, GST Rate, and Type of Supply on item lines below (that
+            data lives on the Stock Item master, not the voucher itself).
+          </p>
+        )}
         <ErrorBanner message={vouchers.error} />
-        <ResultView value={vouchers.result} />
+        {vouchers.result !== null ? (
+          <>
+            <div className="result-view-toggle">
+              <button
+                type="button"
+                className={voucherView === 'tables' ? '' : 'ghost'}
+                onClick={() => setVoucherView('tables')}
+              >
+                Voucher Tables
+              </button>
+              <button
+                type="button"
+                className={voucherView === 'flat' ? '' : 'ghost'}
+                onClick={() => setVoucherView('flat')}
+              >
+                Flat Table / Raw JSON
+              </button>
+            </div>
+            {voucherView === 'tables' ? (
+              <VoucherResultView vouchers={vouchers.result} stockItems={stockItems.result ?? undefined} />
+            ) : (
+              <ResultView value={vouchers.result} />
+            )}
+          </>
+        ) : (
+          <ResultView value={vouchers.result} />
+        )}
+      </div>
+
+      {/*
+        Voucher Functions added 2026-12-04 at explicit request — one
+        dedicated card per standard Tally voucher behavior (Credit Note,
+        Debit Note, Bills/Purchase, and the rest of TallyPrime's standard
+        types), replacing "type the voucher type into the Vouchers card's
+        free-text field" with a one-click button per type. See
+        VoucherFunctionCard.tsx's own doc comment for the full design: each
+        card is an INDEPENDENT 'VOUCHERS' job (same backend call, same cost,
+        same already-fixed extraction/mapping pipeline as the generic
+        Vouchers card above — zero backend changes), filtered client-side by
+        RESOLVED reserved behavior (via VoucherTypeResolver, a frontend port
+        of the same RESERVEDNAME-walk the Invoice export below already
+        relies on) rather than a hardcoded literal type name, so a company
+        that renamed e.g. "Debit Note" is still found correctly.
+      */}
+      <div className="card">
+        <div className="card-title">
+          <IconExtract />
+          <h2>Voucher Functions — by type</h2>
+        </div>
+        <p className="muted">
+          One dedicated card per standard Tally voucher type, using the Company/From/To above. Each
+          resolves this company's own real configured type name(s) for that behavior (handles renamed/
+          custom-variant types, e.g. "TAX INVOICE" for Sales) — run "Voucher Types" above first. No
+          "Download Excel" here (see the Vouchers card above for a real single-type Excel export —
+          type this function's name into its Voucher type field).
+        </p>
+      </div>
+      {STANDARD_VOUCHER_FUNCTIONS.map(({ reservedBehavior, label }) => (
+        <VoucherFunctionCard
+          key={reservedBehavior}
+          label={label}
+          reservedBehavior={reservedBehavior}
+          company={company}
+          fromDate={fromDate}
+          toDate={toDate}
+          resolver={voucherTypeResolver}
+          resolverReady={voucherTypesResolverReady}
+          stockItems={stockItems.result ?? undefined}
+        />
+      ))}
+
+      {/*
+        Invoice added 2026-11-17 at the user's request — the Zoho-mapped
+        Invoice export, available from Tally Direct without running a Full
+        Sync first. DERIVED from Vouchers+VoucherTypes+StockItems (every
+        real voucher whose type resolves to Sales via RESERVEDNAME, reshaped
+        by the SAME InvoiceMapper Full Sync uses) — same "derived, computed
+        on this backend" shape as COA/Customer/Vendor above, but genuinely
+        Zoho-shaped rows, not raw TallyVoucher fields. Download Excel on
+        this card writes the real Invoice.xlsx template, not a debug sheet.
+      */}
+      <div className="card">
+        <div className="card-header">
+          <h3>Invoice</h3>
+          <RunButton
+            busy={invoice.busy}
+            status={invoice.status}
+            onClick={() => void invoice.run({ company, from: fromDate, to: toDate })}
+          />
+          <DownloadExcelButton
+            jobId={invoice.jobId}
+            hasResult={invoice.result !== null}
+            label={`${company || 'tally'}-invoice`}
+          />
+        </div>
+        <p className="muted small">
+          Every real Sales-type voucher in range (resolved by RESERVEDNAME, so a renamed "Invoice" type or
+          a custom variant like "TAX INVOICE" is included), reshaped into the real Zoho Invoice.xlsx columns
+          — the same mapping Full Sync's Invoice export uses, just without needing a full sync first.
+        </p>
+        <ErrorBanner message={invoice.error} />
+        <ResultView value={invoice.result} />
       </div>
 
       <div className="card">

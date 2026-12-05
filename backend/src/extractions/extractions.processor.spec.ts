@@ -5,6 +5,9 @@ describe('ExtractionsProcessor', () => {
     overrides: {
       sendCommand?: jest.Mock;
       getLedgers?: jest.Mock;
+      getVoucherTypes?: jest.Mock;
+      getVouchers?: jest.Mock;
+      getStockItems?: jest.Mock;
       findFirst?: jest.Mock;
       updateMany?: jest.Mock;
     } = {},
@@ -40,10 +43,11 @@ describe('ExtractionsProcessor', () => {
       getLedgers:
         overrides.getLedgers ?? jest.fn().mockResolvedValue([{ name: 'Cash' }, { name: 'Sales' }]),
       getCompanies: jest.fn(),
-      getStockItems: jest.fn(),
+      getStockItems: overrides.getStockItems ?? jest.fn().mockResolvedValue([]),
       getGroups: jest.fn(),
+      getVoucherTypes: overrides.getVoucherTypes ?? jest.fn().mockResolvedValue([]),
     };
-    const transactions = { getVouchers: jest.fn() };
+    const transactions = { getVouchers: overrides.getVouchers ?? jest.fn().mockResolvedValue([]) };
     const diagnostics = { probe: jest.fn(), getRaw: jest.fn() };
 
     const processor = new ExtractionsProcessor(
@@ -56,7 +60,7 @@ describe('ExtractionsProcessor', () => {
       transactions as any,
       diagnostics as any,
     );
-    return { processor, prisma, tunnel, redis, notifications, masters };
+    return { processor, prisma, tunnel, redis, notifications, masters, transactions };
   }
 
   const job = {
@@ -649,6 +653,85 @@ describe('ExtractionsProcessor', () => {
       expect(rows[0].name).toBe('Best Trans Logistics');
     });
 
+    // Added 2026-11-21 at explicit request — additionalAddresses (Tally's
+    // "Set/alter multiple mailing details" feature) was showing as one
+    // unreadable single column (an array/JSON blob) in both the Tally Direct
+    // table preview and the "Download Excel" button's debug sheet for the
+    // CUSTOMER/VENDOR functions specifically (the ones the user named,
+    // unlike COA — see dispatchDerivedLedgers' own doc comment on why COA is
+    // deliberately untouched). See additional-address-columns.util.spec.ts
+    // for the flattening logic's own exhaustive edge-case coverage (empty
+    // array, >2 entries, mixed counts across rows in the same batch) — these
+    // two tests only confirm it's actually wired into this dispatch path.
+    it('CUSTOMER: flattens each ledger\'s additionalAddresses into its own underscore-numbered columns (2 branch addresses -> "_1"/"_2"), dropping the raw array key', async () => {
+      const getGroups = jest.fn().mockResolvedValue([{ name: 'Sundry Debtors', parent: null }]);
+      const getLedgers = jest.fn().mockResolvedValue([
+        {
+          ...baseLedger,
+          name: 'ABC Traders',
+          parent: 'Sundry Debtors',
+          masterId: 10,
+          additionalAddresses: [
+            { addressName: 'HO', city: 'Gurgaon', state: 'Haryana', gstin: 'GSTIN-A' },
+            { addressName: 'Branch', city: 'Lucknow', state: 'UP', gstin: 'GSTIN-B' },
+          ],
+        },
+      ]);
+      const { processor, redis } = makeDerivedDeps(getGroups, getLedgers);
+
+      await processor.process({
+        data: {
+          mode: 'local',
+          extractionJobId: 'job-customer-addr',
+          type: 'CUSTOMER',
+          payload: { company: 'ABC Ltd' },
+        },
+        attemptsMade: 0,
+        opts: { attempts: 1 },
+        processedOn: Date.now(),
+        isFailed: jest.fn().mockResolvedValue(true),
+      } as any);
+
+      const [, storedJson] = redis.set.mock.calls[0];
+      const rows = JSON.parse(storedJson);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).not.toHaveProperty('additionalAddresses');
+      expect(rows[0].additionalCity_1).toBe('Gurgaon');
+      expect(rows[0].additionalState_1).toBe('Haryana');
+      expect(rows[0].additionalGstin_1).toBe('GSTIN-A');
+      expect(rows[0].additionalAddressName_1).toBe('HO');
+      expect(rows[0].additionalCity_2).toBe('Lucknow');
+      expect(rows[0].additionalGstin_2).toBe('GSTIN-B');
+      expect(rows[0]).not.toHaveProperty('additionalCity_3');
+    });
+
+    it('VENDOR: a ledger with no additionalAddresses at all passes through unaffected (no stray numbered columns fabricated)', async () => {
+      const getGroups = jest.fn().mockResolvedValue([{ name: 'Sundry Creditors', parent: null }]);
+      const getLedgers = jest.fn().mockResolvedValue([
+        { ...baseLedger, name: 'Plain Vendor', parent: 'Sundry Creditors', masterId: 30 },
+      ]);
+      const { processor, redis } = makeDerivedDeps(getGroups, getLedgers);
+
+      await processor.process({
+        data: {
+          mode: 'local',
+          extractionJobId: 'job-vendor-no-addr',
+          type: 'VENDOR',
+          payload: { company: 'ABC Ltd' },
+        },
+        attemptsMade: 0,
+        opts: { attempts: 1 },
+        processedOn: Date.now(),
+        isFailed: jest.fn().mockResolvedValue(true),
+      } as any);
+
+      const [, storedJson] = redis.set.mock.calls[0];
+      const rows = JSON.parse(storedJson);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).not.toHaveProperty('additionalAddress_1');
+      expect(rows[0].name).toBe('Plain Vendor');
+    });
+
     it('rejects CUSTOMER/VENDOR for agent-mode jobs with a clear error instead of silently mis-dispatching', async () => {
       const { processor, tunnel, masters } = makeDeps();
 
@@ -670,6 +753,102 @@ describe('ExtractionsProcessor', () => {
       ).rejects.toThrow(/not yet supported for agent-mediated/);
       expect(tunnel.sendCommand).not.toHaveBeenCalled();
       expect(masters.getGroups).not.toHaveBeenCalled();
+    });
+  });
+
+  // Added 2026-11-17 — INVOICE is the Direct Tally counterpart of Full
+  // Sync's own Invoice export, so it no longer requires a Full Sync run
+  // first (see extraction-action.map.ts's DERIVED_VOUCHER_TYPES doc
+  // comment). DERIVED from Vouchers+VoucherTypes+StockItems, not raw
+  // TallyVoucher objects like CUSTOMER/VENDOR are raw TallyLedger objects —
+  // this one genuinely reshapes into ZohoInvoiceRow via the SAME
+  // InvoiceMapper Full Sync's doMapAll uses.
+  describe('Derived-voucher dispatch (INVOICE)', () => {
+    const baseVoucher = {
+      date: '20260401',
+      narration: null,
+      reference: null,
+      alterId: 1,
+      // Non-empty — an all-empty voucher is deliberately dropped by
+      // InvoiceMapper (a genuinely empty voucher, not a service-only one —
+      // see invoice.mapper.ts's doc comment), which this fixture isn't
+      // trying to test.
+      ledgerEntries: [{ ledgerName: 'Sales Account', amount: 1000, isDeemedPositive: false }],
+      inventoryEntries: [],
+      partyGstin: null,
+      placeOfSupply: null,
+      partyGstRegistrationType: null,
+      gstRegistration: null,
+      currencyCode: null,
+      exchangeRate: null,
+    };
+
+    it('INVOICE (local mode): keeps only the real Sales-type vouchers (resolved by RESERVEDNAME) and reshapes them into ZohoInvoiceRow objects', async () => {
+      const getVoucherTypes = jest.fn().mockResolvedValue([
+        { name: 'Invoice', parent: null, reservedName: 'Sales' },
+        { name: 'Purchase', parent: null, reservedName: 'Purchase' },
+      ]);
+      const getVouchers = jest.fn().mockResolvedValue([
+        { ...baseVoucher, voucherType: 'Invoice', voucherNumber: 'INV-1', partyLedgerName: 'ABC Traders' },
+        { ...baseVoucher, voucherType: 'Purchase', voucherNumber: 'PUR-1', partyLedgerName: 'Supplier Co' },
+      ]);
+      const getStockItems = jest.fn().mockResolvedValue([]);
+      const { processor, redis } = makeDeps({ getVoucherTypes, getVouchers, getStockItems });
+
+      await processor.process({
+        data: {
+          mode: 'local',
+          extractionJobId: 'job-invoice',
+          type: 'INVOICE',
+          payload: { company: 'ABC Ltd', from: '20260401', to: '20260430' },
+        },
+        attemptsMade: 0,
+        opts: { attempts: 1 },
+        processedOn: Date.now(),
+        isFailed: jest.fn().mockResolvedValue(true),
+      } as any);
+
+      expect(getVoucherTypes).toHaveBeenCalledWith('ABC Ltd');
+      expect(getVouchers).toHaveBeenCalledWith(
+        { company: 'ABC Ltd', from: '20260401', to: '20260430' },
+        undefined,
+        'job-invoice',
+      );
+      expect(getStockItems).toHaveBeenCalledWith('ABC Ltd');
+
+      const [, storedJson] = redis.set.mock.calls[0];
+      const rows = JSON.parse(storedJson);
+      // Only the Sales-reserved voucher survives — the Purchase one is
+      // dropped, same filtering Full Sync's own INVOICE bucket applies.
+      expect(rows).toHaveLength(1);
+      // Real ZohoInvoiceRow column names (not raw TallyVoucher fields like
+      // "voucherNumber"/"partyLedgerName") — proves this went through
+      // InvoiceMapper, not a raw pass-through like COA/CUSTOMER/VENDOR.
+      expect(rows[0]['Invoice Number']).toBe('INV-1');
+      expect(rows[0]['Customer Name']).toBe('ABC Traders');
+    });
+
+    it('rejects INVOICE for agent-mode jobs with a clear error instead of silently mis-dispatching', async () => {
+      const { processor, tunnel, masters } = makeDeps();
+
+      await expect(
+        processor.process({
+          data: {
+            mode: 'agent',
+            extractionJobId: 'job-agent-invoice',
+            connectionId: 'conn-1',
+            type: 'INVOICE',
+            payload: { company: 'ABC Ltd' },
+            notifyEmail: 'user@example.com',
+          },
+          attemptsMade: 0,
+          opts: { attempts: 1 },
+          processedOn: Date.now(),
+          isFailed: jest.fn().mockResolvedValue(true),
+        } as any),
+      ).rejects.toThrow(/not yet supported for agent-mediated/);
+      expect(tunnel.sendCommand).not.toHaveBeenCalled();
+      expect(masters.getVoucherTypes).not.toHaveBeenCalled();
     });
   });
 

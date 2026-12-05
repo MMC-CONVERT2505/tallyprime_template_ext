@@ -190,6 +190,7 @@ export class TallyResponseParser {
       const payment = this.readPaymentDetails(l?.['PAYMENTDETAILS.LIST']);
       const gstReg = this.readLatestGstRegDetails(l?.['LEDGSTREGDETAILS.LIST']);
       const gst = this.readLatestGstDetails(l?.['GSTDETAILS.LIST']);
+      const mobile = readText(l?.LEDGERMOBILE);
       return {
         name: readText(l?.NAME) ?? readText(l?.['@_NAME']) ?? '',
         parent: readText(l?.PARENT),
@@ -210,7 +211,7 @@ export class TallyResponseParser {
         panNumber: readText(l?.INCOMETAXNUMBER),
         email: readText(l?.EMAIL),
         phone: readText(l?.LEDGERPHONE),
-        mobile: readText(l?.LEDGERMOBILE),
+        mobile,
         billingAddress: this.readAddressList(l?.['ADDRESS.LIST']),
         billingState: readText(l?.LEDSTATENAME),
         billingCountry: readText(l?.COUNTRYNAME),
@@ -299,6 +300,8 @@ export class TallyResponseParser {
         transactionType: payment.transactionType,
         ...this.readMsmeRegistrationDetails(l?.['MSMEREGISTRATIONDETAILS.LIST']),
         defaultWhatsAppContactLabel: this.readDefaultWhatsAppLabel(l?.['CONTACTDETAILS.LIST']),
+        // See TallyLedger.defaultWhatsAppNumber's doc comment.
+        defaultWhatsAppNumber: this.readDefaultWhatsAppNumber(l?.['CONTACTDETAILS.LIST'], mobile),
         additionalAddresses: this.readAdditionalAddresses(l?.['LEDMULTIADDRESSLIST.LIST']),
         // See BASE_CURRENCY_CODE's doc comment above this class.
         currencyCode: BASE_CURRENCY_CODE,
@@ -336,22 +339,70 @@ export class TallyResponseParser {
 
   /**
    * CONTACTDETAILS.LIST — confirmed real, populated on 5,593/8,195 real
-   * ledgers. NOT a second phone number despite Tally's UI showing it under
-   * "Contact Details": each entry's NAME is a LABEL referencing one of this
-   * ledger's OTHER contact fields (e.g. "Primary Mobile No.", matching
-   * LEDGERMOBILE above — the entry carries no number of its own, confirmed
-   * live: its own PHONENUMBER sub-field was blank on the one real populated
-   * example found), and ISDEFAULTWHATSAPPNUM marks which one Tally treats as
-   * the default WhatsApp contact — exactly what the Ledger Alteration
-   * screen's "Default WhatsApp No.: Primary Mobile No." row displays.
-   * Returns that label as-is (not resolved to a raw number) so this matches
-   * Tally's own UI text exactly rather than guessing which other field to
-   * cross-reference it against.
+   * ledgers. Tally's UI shows this under "Contact Details"; each entry's
+   * NAME is usually a LABEL referencing one of this ledger's OTHER contact
+   * fields (e.g. "Primary Mobile No.", matching LEDGERMOBILE), but can also
+   * be a real person's name ("Saurabhh Sharma") or a bare number typed
+   * directly as the name ("9958505143") — ISDEFAULTWHATSAPPNUM marks which
+   * one entry Tally treats as the default WhatsApp contact, exactly what
+   * the Ledger Alteration screen's "Default WhatsApp No.: <label>" row
+   * displays. Returns that label as-is — display metadata only, see
+   * readDefaultWhatsAppNumber for the resolved number.
    */
   private readDefaultWhatsAppLabel(contactDetailsList: unknown): string | null {
     const entries = toArray<any>(contactDetailsList);
     const whatsAppEntry = entries.find((e) => readYesNo(e?.ISDEFAULTWHATSAPPNUM));
     return whatsAppEntry ? readText(whatsAppEntry?.NAME) : null;
+  }
+
+  /**
+   * See TallyLedger.defaultWhatsAppNumber's doc comment for the full
+   * correction this represents. Prefers the CONTACTDETAILS entry's own
+   * PHONENUMBER (prefixed with COUNTRYISDCODE when present) — VERIFIED
+   * live populated on 715/8,195 real ledgers, including the exact "Primary
+   * Mobile No." label case Tally's own UI resolves and displays inline.
+   * Falls back to the bare label text when it already IS the number (a
+   * real data-entry pattern: a user typing the number straight into the
+   * contact's NAME field instead of PHONENUMBER, confirmed live on several
+   * real ledgers, e.g. "9958505143") — detected as "mostly digits/+/-/,
+   * /spaces", not a strict phone-format regex, since this project doesn't
+   * validate phone numbers anywhere else either.
+   *
+   * `ledgerMobile` param added 2026-11-18 — folds the SAME ledger.mobile
+   * fallback resolveDefaultWhatsAppNumber (ledger-contact.shared.ts) used
+   * to apply ONLY inside the Zoho Customer/Vendor mappers directly into
+   * this raw field, so Tally Direct's own raw Customer/Vendor export shows
+   * the resolved number too, not just the Zoho-mapped one. Covers both: an
+   * explicit "Primary Mobile No." entry, and a ledger whose
+   * CONTACTDETAILS.LIST is entirely empty (VERIFIED live on "3MELECTRO &
+   * COMM I (BANGLORE)", MasterID 2569 — genuinely no entries at all, yet
+   * Tally's own Ledger Alteration screen still shows "Default WhatsApp
+   * No.: Primary Mobile No. (+91-9886662075)", its own implicit default
+   * with no record written).
+   */
+  private readDefaultWhatsAppNumber(
+    contactDetailsList: unknown,
+    ledgerMobile: string | null,
+  ): string | null {
+    const entries = toArray<any>(contactDetailsList);
+    const whatsAppEntry = entries.find((e) => readYesNo(e?.ISDEFAULTWHATSAPPNUM));
+
+    if (!whatsAppEntry) return ledgerMobile;
+
+    const ownNumber = readText(whatsAppEntry?.PHONENUMBER);
+    if (ownNumber) {
+      const isdCode = readText(whatsAppEntry?.COUNTRYISDCODE);
+      return isdCode ? `${isdCode}-${ownNumber}` : ownNumber;
+    }
+
+    const label = readText(whatsAppEntry?.NAME);
+    if (label && /^[\d\s+\-,()]+$/.test(label)) {
+      return label;
+    }
+    if (label === 'Primary Mobile No.' && ledgerMobile) {
+      return ledgerMobile;
+    }
+    return null;
   }
 
   /**
@@ -364,13 +415,37 @@ export class TallyResponseParser {
    * deductTdsInSameVoucher's doc comment: without it, every ledger with no
    * additional addresses at all got a single bogus
    * `{addressName: null, address: null}` entry instead of `[]`.
+   *
+   * Expanded 2026-11-18 — see TallyLedger.additionalAddresses' doc comment
+   * for the full field list and live population counts (84 real GSTINs,
+   * etc.). `phone`/`mobile` are read bare, WITHOUT the COUNTRYISDCODE
+   * prefix readDefaultWhatsAppNumber adds for CONTACTDETAILS.LIST's own
+   * number — Tally's "Mailing Details" screen shows this address's
+   * COUNTRYISDCODE as its own separate field (a country/dial code for the
+   * WHOLE address, not specifically either number), not a per-number
+   * prefix, so prepending it to one arbitrarily would misrepresent the
+   * other.
    */
   private readAdditionalAddresses(
     multiAddressList: unknown,
-  ): { addressName: string | null; address: string | null }[] {
+  ): NonNullable<TallyLedger['additionalAddresses']> {
     return this.toObjectEntries(multiAddressList).map((entry) => ({
       addressName: readText(entry?.ADDRESSNAME),
       address: this.readAddressList(entry?.['ADDRESS.LIST']),
+      state: readText(entry?.STATE),
+      country: readText(entry?.COUNTRYNAME),
+      pincode: readText(entry?.PINCODE),
+      city: readText(entry?.CITY),
+      contactPerson: readText(entry?.CONTACTPERSON),
+      phone: readText(entry?.PHONENUMBER),
+      mobile: readText(entry?.MOBILENUMBER),
+      fax: readText(entry?.FAXNUMBER),
+      email: readText(entry?.EMAIL),
+      panNumber: readText(entry?.INCOMETAXNUMBER),
+      tinNumber: readText(entry?.VATTINNUMBER),
+      cstNumber: readText(entry?.INTERSTATESTNUMBER),
+      gstin: readText(entry?.PARTYGSTIN),
+      gstRegistrationType: readText(entry?.GSTREGISTRATIONTYPE),
     }));
   }
 
@@ -473,9 +548,18 @@ export class TallyResponseParser {
    *  entry per line — confirmed against fast-xml-parser's actual output
    *  (`{ "ADDRESS.LIST": { "ADDRESS": ["line1", "line2"] } }`). Joined with
    *  a newline into the single billingAddress field callers actually want. */
-  private readAddressList(addressList: unknown): string | null {
-    const container = addressList as { ADDRESS?: unknown } | null | undefined;
-    const lines = toArray<unknown>(container?.ADDRESS)
+  /**
+   * `childKey` added 2026-11-16 — TallyVoucher.buyerAddress/dispatchFromAddress
+   * reuse this same multi-line-join logic, but their own repeating child
+   * element is named after the LIST itself (BASICBUYERADDRESS.LIST ->
+   * <BASICBUYERADDRESS>, DISPATCHFROMADDRESS.LIST -> <DISPATCHFROMADDRESS>),
+   * not the generic <ADDRESS> every ledger/group ADDRESS.LIST uses —
+   * VERIFIED live against real Invoice AJP/26-27/6. Defaults to 'ADDRESS'
+   * so every existing caller is unaffected.
+   */
+  private readAddressList(addressList: unknown, childKey = 'ADDRESS'): string | null {
+    const container = addressList as Record<string, unknown> | null | undefined;
+    const lines = toArray<unknown>(container?.[childKey])
       .map((line) => readText(line))
       .filter((line): line is string => line !== null);
     return lines.length > 0 ? lines.join('\n') : null;
@@ -702,6 +786,9 @@ export class TallyResponseParser {
       masterId: readInt(v?.MASTERID),
       numberingMethod: readText(v?.NUMBERINGMETHOD),
       isDeemedPositive: readYesNo(v?.ISDEEMEDPOSITIVE),
+      // See TallyVoucherType.reservedName's doc comment — same @_RESERVEDNAME
+      // attribute mechanism as TallyLedger.reservedName above.
+      reservedName: readText(v?.['@_RESERVEDNAME']) || null,
     }));
   }
 
@@ -1161,6 +1248,8 @@ export class TallyResponseParser {
           // doc comment.
           gstOverrideClassification: readText(e?.GSTOVRDNCLASSIFICATION),
           gstIneligibleItc: readYesNo(e?.GSTOVRDNINELIGIBLEITC),
+          // See TallyLedgerEntry.narration's doc comment.
+          narration: readText(e?.NARRATION),
         };
       });
 
@@ -1180,6 +1269,17 @@ export class TallyResponseParser {
         // doc comment.
         gstOverrideClassification: readText(e?.GSTOVRDNCLASSIFICATION),
         gstIneligibleItc: readYesNo(e?.GSTOVRDNINELIGIBLEITC),
+        // See TallyInventoryEntry.rateUnit's doc comment.
+        rateUnit: this.readRateUnit(e?.RATE),
+        // See TallyInventoryEntry.godown's doc comment.
+        godown: this.readGodownName(e?.['BATCHALLOCATIONS.LIST']),
+        // See TallyInventoryEntry.batchName's doc comment.
+        batchName: this.readBatchName(e?.['BATCHALLOCATIONS.LIST']),
+        // See TallyInventoryEntry.lineDescription's doc comment.
+        lineDescription: this.readAddressList(
+          e?.['BASICUSERDESCRIPTION.LIST'],
+          'BASICUSERDESCRIPTION',
+        ),
       }));
 
     const partyLedgerName = readText(v?.PARTYLEDGERNAME);
@@ -1208,6 +1308,77 @@ export class TallyResponseParser {
       exchangeRate: currency.exchangeRate,
       // See TallyVoucher.isReverseChargeApplicable's doc comment.
       isReverseChargeApplicable: readYesNo(v?.ISREVERSECHARGEAPPLICABLE),
+      // See TallyVoucher's matching doc comments (irn through
+      // dueDateOfPayment) for the full live verification.
+      irn: readText(v?.IRN),
+      irnAckNumber: readText(v?.IRNACKNO),
+      irnAckDate: readText(v?.IRNACKDATE),
+      isIrnCancelled: readYesNo(v?.IRNCANCELLED),
+      irnCancelDate: readText(v?.IRNCANCELDATE),
+      irnCancelReason: readText(v?.IRNCANCELREASON),
+      irnCancelCode: readText(v?.IRNCANCELCODE),
+      priceLevel: readText(v?.PRICELEVEL),
+      buyerOrderNumber: readText(toArray<any>(v?.['INVOICEORDERLIST.LIST'])[0]?.BASICPURCHASEORDERNO),
+      buyerOrderDate: readText(toArray<any>(v?.['INVOICEORDERLIST.LIST'])[0]?.BASICORDERDATE),
+      buyerName: readText(v?.BASICBUYERNAME),
+      buyerAddress: this.readAddressList(v?.['BASICBUYERADDRESS.LIST'], 'BASICBUYERADDRESS'),
+      consigneeName: readText(v?.CONSIGNEEMAILINGNAME),
+      consigneeGstin: readText(v?.CONSIGNEEGSTIN),
+      consigneeState: readText(v?.CONSIGNEESTATENAME),
+      consigneePincode: readText(v?.CONSIGNEEPINCODE),
+      consigneeCountry: readText(v?.CONSIGNEECOUNTRYNAME),
+      dispatchFromName: readText(v?.DISPATCHFROMNAME),
+      dispatchFromAddress: this.readAddressList(
+        v?.['DISPATCHFROMADDRESS.LIST'],
+        'DISPATCHFROMADDRESS',
+      ),
+      dispatchFromState: readText(v?.DISPATCHFROMSTATENAME),
+      dispatchFromPincode: readText(v?.DISPATCHFROMPINCODE),
+      dispatchFromPlace: readText(v?.DISPATCHFROMPLACE),
+      transporterName: readText(v?.TRANSPORTERNAME),
+      finalDestination: readText(v?.BASICFINALDESTINATION),
+      dueDateOfPayment: readText(v?.BASICDUEDATEOFPYMT),
+      // See TallyVoucher.deliveryNoteNumber/deliveryNoteDate's doc comment.
+      deliveryNoteNumber: readText(
+        toArray<any>(v?.['INVOICEDELNOTES.LIST'])[0]?.BASICSHIPDELIVERYNOTE,
+      ),
+      deliveryNoteDate: readText(toArray<any>(v?.['INVOICEDELNOTES.LIST'])[0]?.BASICSHIPPINGDATE),
+      // See TallyVoucher.dispatchDocNumber's doc comment.
+      dispatchDocNumber: readText(v?.BASICSHIPDOCUMENTNO),
+      // See TallyVoucher's matching doc comments (effectiveDate through
+      // gstNotExported) for the full 2026-11-19 live verification.
+      effectiveDate: readText(v?.EFFECTIVEDATE),
+      referenceDate: readText(v?.REFERENCEDATE),
+      partyMailingName: readText(v?.PARTYMAILINGNAME),
+      partyPincode: readText(v?.PARTYPINCODE),
+      partyState: readText(v?.STATENAME),
+      billOfEntryNumber: readText(v?.BILLOFENTRYNO),
+      billOfEntryDate: readText(v?.BILLOFENTRYDATE),
+      portCode: readText(v?.PORTCODE),
+      placeOfReceiptByShipper: readText(v?.BASICPLACEOFRECEIPT),
+      portOfLoading: readText(v?.BASICPORTOFLOADING),
+      portOfDischarge: readText(v?.BASICPORTOFDISCHARGE),
+      vesselFlightNumber: readText(v?.BASICSHIPVESSELNO),
+      countryOfDestination: readText(v?.BASICDESTINATIONCOUNTRY),
+      carrierNameAgent: readText(v?.CARRIERNAME),
+      lorryReceiptNumber: readText(v?.LORRYRECPTNO),
+      billOfLadingNumber: readText(v?.BILLOFLADINGNO),
+      billOfLadingDate: readText(v?.BILLOFLADINGDATE),
+      eWayBillApplicable: readYesNo(v?.ISEWAYBILLAPPLICABLE),
+      eWayBillExcluded: readYesNo(v?.ISEWAYBILLEXCLUDED),
+      gstSupplyType: readText(v?.GSTSUPPLYTYPE),
+      tcsAdjustmentType: readText(v?.TCSADJUSTMENTTYPE),
+      gstNotExported: readYesNo(v?.GSTNOTEXPORTED),
+      costCentreName: readText(v?.COSTCENTRENAME),
+      partyAddress: this.readAddressList(v?.['ADDRESS.LIST']),
+      consigneeCity: readText(v?.CONSIGNEECITY),
+      // See TallyVoucher.otherReference's doc comment.
+      otherReference: readText(v?.BASICORDERREF),
+      partyOrderNumber: readText(v?.PARTYORDERNO),
+      partyOrderDate: readText(v?.PARTYORDERDATE),
+      // See TallyVoucher.shippingBillNumber/shippingBillDate's doc comment.
+      shippingBillNumber: readText(v?.SHIPPINGBILLNO),
+      shippingBillDate: readText(v?.SHIPPINGBILLDATE),
     };
   }
 
@@ -1216,9 +1387,21 @@ export class TallyResponseParser {
    * multiple bills — part-payments, adjustments) — added 2026-09-05. Takes
    * the first entry that actually carries a credit period rather than
    * summing/averaging across bills, since Zoho's Due Date is a single
-   * voucher-level value; real data for this project's test company never
-   * populates this field at all (see TallyLedgerEntry.billCreditPeriodDays's
-   * doc comment), so this is unverified against a genuinely non-empty case.
+   * voucher-level value.
+   *
+   * UPDATE 2026-11-19: this field's own doc comment previously called it
+   * "unverified — real data for this project's test company never
+   * populates this field at all" — that was WRONG, and the root cause was
+   * a request-side gap, not sparse data: EnvelopeBuilder.buildVouchersRequest
+   * only fetched the PARENT `AllLedgerEntries.List`, and Tally's default
+   * sub-view for a nested BILLALLOCATIONS.LIST entry under that turns out to
+   * expose ONLY its AMOUNT — BILLCREDITPERIOD (and NAME, see
+   * readBillAllocations below) were silently absent on every real voucher,
+   * confirmed by diffing the exact same real Purchase voucher
+   * (AJP/26-27/347) with and without an explicit
+   * `AllLedgerEntries.BillAllocations.BillCreditPeriod` FETCH. Now that
+   * buildVouchersRequest fetches it explicitly, a real Credit Note bill
+   * allocation (settling "AJP/24-25/2602") correctly resolves "30 Days".
    */
   private readBillCreditPeriod(billAllocations: unknown): number | null {
     const entries = toArray<any>(billAllocations);
@@ -1231,21 +1414,38 @@ export class TallyResponseParser {
 
   /**
    * Same REPEATING-list source as readBillCreditPeriod (BILLALLOCATIONS.LIST)
-   * — see TallyLedgerEntry.billAllocations's doc comment for why this is
-   * best-effort/not yet live-verified. Unlike readBillCreditPeriod (which
-   * only needs the first populated value, since Due Date is a single
-   * voucher-level column), every allocation is kept here — a payment/credit
-   * can apply against more than one bill, and callers need to know about
-   * each one, not just the first.
+   * — see that method's doc comment for the 2026-11-19 fetch-gap fix this
+   * shares. Unlike readBillCreditPeriod (which only needs the first
+   * populated value, since Due Date is a single voucher-level column),
+   * every allocation is kept here — a payment/credit can apply against more
+   * than one bill, and callers need to know about each one, not just the
+   * first (this is the literal fix for "bills not appearing in multiple
+   * lines" in the Tally Direct view).
+   *
+   * `billType` (BILLTYPE — "New Ref"/"Agst Ref"/"Advance"/"On Account") and
+   * `billCreditPeriodDays` (BILLCREDITPERIOD, read per-entry rather than
+   * only via readBillCreditPeriod's first-populated-wins convenience field)
+   * added 2026-11-19, VERIFIED live against two real vouchers: a Purchase
+   * voucher's own single allocation reads `{name: "RY/26-27/67", billType:
+   * "New Ref", billCreditPeriodDays: null}`; a Credit Note's reads `{name:
+   * "AJP/24-25/2602", billType: "Agst Ref", billCreditPeriodDays: 30}` — the
+   * "Agst Ref" case is also this project's best available signal for a
+   * Credit Note's "Original Invoice No." (see TallyVoucher's doc comment on
+   * why no separate ORIGINVOICEDETAILS.LIST-backed field was added instead).
    */
-  private readBillAllocations(
-    billAllocations: unknown,
-  ): { name: string | null; amount: number | null }[] {
+  private readBillAllocations(billAllocations: unknown): {
+    name: string | null;
+    amount: number | null;
+    billType: string | null;
+    billCreditPeriodDays: number | null;
+  }[] {
     return toArray<any>(billAllocations)
       .filter((entry) => entry !== null && typeof entry === 'object')
       .map((entry) => ({
         name: readText(entry?.NAME),
         amount: parseTallyAmount(readText(entry?.AMOUNT)),
+        billType: readText(entry?.BILLTYPE),
+        billCreditPeriodDays: readInt(entry?.BILLCREDITPERIOD),
       }));
   }
 
@@ -1259,6 +1459,33 @@ export class TallyResponseParser {
   private readPrimaryAccountLedger(accountingAllocations: unknown): string | null {
     const entries = toArray<any>(accountingAllocations);
     return readText(entries[0]?.LEDGERNAME);
+  }
+
+  /** See TallyInventoryEntry.godown's doc comment — BATCHALLOCATIONS.LIST's
+   *  first/primary entry carries the real per-line Godown, same "first
+   *  entry wins" convention as readPrimaryAccountLedger. */
+  private readGodownName(batchAllocations: unknown): string | null {
+    const entries = toArray<any>(batchAllocations);
+    return readText(entries[0]?.GODOWNNAME);
+  }
+
+  /** See TallyInventoryEntry.batchName's doc comment — same
+   *  BATCHALLOCATIONS.LIST entry/convention as readGodownName, just its
+   *  BATCHNAME sibling tag instead of GODOWNNAME. */
+  private readBatchName(batchAllocations: unknown): string | null {
+    const entries = toArray<any>(batchAllocations);
+    return readText(entries[0]?.BATCHNAME);
+  }
+
+
+  /** See TallyInventoryEntry.rateUnit's doc comment — the unit half of a
+   *  RATE value like "65.00/kgs". Null when the raw text has no "/" at
+   *  all (no unit recorded), not just when RATE itself is absent. */
+  private readRateUnit(rate: unknown): string | null {
+    const raw = readText(rate);
+    if (!raw || !raw.includes('/')) return null;
+    const unit = raw.slice(raw.indexOf('/') + 1).trim();
+    return unit || null;
   }
 
   /**

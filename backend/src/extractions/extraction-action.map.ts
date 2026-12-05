@@ -32,6 +32,8 @@ export const EXTRACTABLE_TYPES = [
   ExtractionType.COA,
   ExtractionType.CUSTOMER,
   ExtractionType.VENDOR,
+  // Added 2026-11-17 — see DERIVED_VOUCHER_TYPES' doc comment below.
+  ExtractionType.INVOICE,
 ] as const;
 
 export type ExtractableType = (typeof EXTRACTABLE_TYPES)[number];
@@ -70,6 +72,28 @@ export function isDerivedLedgerType(type: ExtractionType): type is DerivedLedger
   return (DERIVED_LEDGER_TYPES as readonly ExtractionType[]).includes(type);
 }
 
+/**
+ * INVOICE — Tally Direct's own Zoho-mapped Invoice export, added 2026-11-17
+ * at the user's explicit request to NOT require a Full Sync run first. Same
+ * "derived, computed on this backend from other Tally Collections, no
+ * TunnelAction of its own" shape as DERIVED_LEDGER_TYPES above, but sourced
+ * from Vouchers+VoucherTypes+StockItems instead of Ledgers+Groups: fetches
+ * every real voucher in the requested range, keeps only the ones whose
+ * VoucherTypeHierarchyResolver.resolveReservedBehavior resolves to 'Sales'
+ * (the same RESERVEDNAME-walk this project's Full Sync pipeline already uses
+ * — see full-sync-mapping.service.ts's VOUCHER_TYPE_BY_ENTITY), then reshapes
+ * them with the exact same InvoiceMapper Full Sync uses, so the two paths
+ * can never silently drift apart. See
+ * ExtractionsProcessor.dispatchDerivedVouchers.
+ */
+export const DERIVED_VOUCHER_TYPES = [ExtractionType.INVOICE] as const;
+
+export type DerivedVoucherType = (typeof DERIVED_VOUCHER_TYPES)[number];
+
+export function isDerivedVoucherType(type: ExtractionType): type is DerivedVoucherType {
+  return (DERIVED_VOUCHER_TYPES as readonly ExtractionType[]).includes(type);
+}
+
 /** The subset of EXTRACTABLE_TYPES that are Tally masters (not transactional
  *  vouchers, not the RAW escape hatch) — what POST /extractions/fetch-master
  *  accepts as `masterType`. */
@@ -83,7 +107,10 @@ export const MASTER_EXTRACTABLE_TYPES = [
 
 export type MasterExtractableType = (typeof MASTER_EXTRACTABLE_TYPES)[number];
 
-const TYPE_TO_ACTION: Record<Exclude<ExtractableType, DerivedLedgerType>, TunnelAction> = {
+const TYPE_TO_ACTION: Record<
+  Exclude<ExtractableType, DerivedLedgerType | DerivedVoucherType>,
+  TunnelAction
+> = {
   [ExtractionType.COMPANIES]: 'companies',
   [ExtractionType.LEDGERS]: 'ledgers',
   [ExtractionType.STOCK_ITEMS]: 'stockItems',
@@ -100,9 +127,11 @@ const TYPE_TO_ACTION: Record<Exclude<ExtractableType, DerivedLedgerType>, Tunnel
   [ExtractionType.VOUCHER_TYPES]: 'voucherTypes',
 };
 
-/** Only valid for a non-derived type — see isDerivedLedgerType's doc
- *  comment; callers must branch on that FIRST (ExtractionsProcessor.dispatch
- *  does). */
-export function toTunnelAction(type: Exclude<ExtractableType, DerivedLedgerType>): TunnelAction {
+/** Only valid for a non-derived type — see isDerivedLedgerType/
+ *  isDerivedVoucherType's doc comments; callers must branch on both FIRST
+ *  (ExtractionsProcessor.dispatch does). */
+export function toTunnelAction(
+  type: Exclude<ExtractableType, DerivedLedgerType | DerivedVoucherType>,
+): TunnelAction {
   return TYPE_TO_ACTION[type];
 }

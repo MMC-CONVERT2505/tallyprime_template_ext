@@ -80,6 +80,22 @@ describe('EnvelopeBuilder', () => {
     expect(xml).toContain('<NATIVEMETHOD>GSTDETAILS.LIST</NATIVEMETHOD>');
   });
 
+  it('requests LEDMULTIADDRESSLIST\'s own state/contact/phone/mobile/fax/email/PAN/TIN/CST/GSTIN/city sub-fields (added 2026-11-18)', () => {
+    const xml = builder.buildLedgersRequest('ABC Ltd');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.LIST</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.EMAIL</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.PHONENUMBER</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.MOBILENUMBER</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.FAXNUMBER</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.COUNTRYISDCODE</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.CONTACTPERSON</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.INCOMETAXNUMBER</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.INTERSTATESTNUMBER</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.VATTINNUMBER</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.PARTYGSTIN</NATIVEMETHOD>');
+    expect(xml).toContain('<NATIVEMETHOD>LEDMULTIADDRESSLIST.CITY</NATIVEMETHOD>');
+  });
+
   it('never adds a third inline XML comment inside the Lean Ledgers collection body (live-confirmed fragility — see buildLedgersRequest\'s doc comment)', () => {
     const xml = builder.buildLedgersRequest('ABC Ltd');
     const collectionBody = xml.slice(xml.indexOf('<COLLECTION NAME="Lean Ledgers"'), xml.indexOf('</COLLECTION>'));
@@ -303,6 +319,12 @@ describe('EnvelopeBuilder', () => {
       expect(xml).toContain('<FETCH>PartyLedgerName</FETCH>');
       expect(xml).toContain('<FETCH>AllLedgerEntries.List</FETCH>');
       expect(xml).toContain('<FETCH>AllInventoryEntries.List</FETCH>');
+      expect(xml).toContain('<FETCH>AllInventoryEntries.BatchAllocations.List</FETCH>');
+      expect(xml).toContain('<FETCH>AllInventoryEntries.BatchAllocations.GodownName</FETCH>');
+      expect(xml).toContain('<FETCH>AllInventoryEntries.BasicUserDescription.List</FETCH>');
+      expect(xml).toContain('<FETCH>BASICSHIPDOCUMENTNO</FETCH>');
+      expect(xml).toContain('<FETCH>SHIPPINGBILLNO</FETCH>');
+      expect(xml).toContain('<FETCH>SHIPPINGBILLDATE</FETCH>');
     });
 
     it('filters by date range via a self-contained $$Date literal FILTER/formula, not ##SVFROMDATE/##SVTODATE', () => {
@@ -324,6 +346,63 @@ describe('EnvelopeBuilder', () => {
       const xml = builder.buildVouchersRequest('ABC Ltd', '20260405', '20260409');
       expect(xml).toContain('$$Date:&quot;5-Apr-2026&quot;');
       expect(xml).toContain('$$Date:&quot;9-Apr-2026&quot;');
+    });
+
+    // A 6th optional param, `widenDateRangeToFullMonths` — see
+    // EnvelopeBuilder.dateRangeFormula's 2026-11-24 doc comment: a real
+    // TallyPrime build was VERIFIED live to silently return ZERO vouchers
+    // whenever the FILTER's upper ($Date <=) bound isn't the last calendar
+    // day of its month, reproducible across a dozen+ combinations against a
+    // real company, independent of range width — even though the exact same
+    // $$Date:"D-Mon-YYYY" syntax this project already uses is correct.
+    // Defaults to false (the exact literal dates, unchanged) rather than
+    // widening unconditionally — only TransactionExtractionService.
+    // fetchVouchersSafely's retry-on-empty path ever passes `true`, after an
+    // earlier always-widen version of this fix was found live to make even
+    // a single-day ad-hoc query fetch (and spend 5+ minutes parsing) an
+    // entire month of every voucher type.
+    describe('widenDateRangeToFullMonths (the 2026-11-24 partial-month $Date FILTER workaround)', () => {
+      it('defaults to the exact requested dates, not widened, when omitted', () => {
+        const xml = builder.buildVouchersRequest('ABC Ltd', '20260405', '20260409');
+        expect(xml).toContain(
+          '<SYSTEM TYPE="Formulae" NAME="VoucherDateRangeFilter">$Date &gt;= $$Date:&quot;5-Apr-2026&quot; ' +
+            'AND $Date &lt;= $$Date:&quot;9-Apr-2026&quot;</SYSTEM>',
+        );
+      });
+
+      it('widens a partial-month range out to the full enclosing calendar month, inclusive both ends, when true', () => {
+        const xml = builder.buildVouchersRequest('ABC Ltd', '20260405', '20260409', undefined, true);
+        expect(xml).toContain(
+          '<SYSTEM TYPE="Formulae" NAME="VoucherDateRangeFilter">$Date &gt;= $$Date:&quot;1-Apr-2026&quot; ' +
+            'AND $Date &lt;= $$Date:&quot;30-Apr-2026&quot;</SYSTEM>',
+        );
+      });
+
+      it('widens a multi-month range out to the full enclosing months on each end independently', () => {
+        const xml = builder.buildVouchersRequest('ABC Ltd', '20260215', '20260410', undefined, true);
+        expect(xml).toContain(
+          '<SYSTEM TYPE="Formulae" NAME="VoucherDateRangeFilter">$Date &gt;= $$Date:&quot;1-Feb-2026&quot; ' +
+            'AND $Date &lt;= $$Date:&quot;30-Apr-2026&quot;</SYSTEM>',
+        );
+      });
+
+      it('leaves an already month-aligned range unchanged even when widening is requested', () => {
+        const xml = builder.buildVouchersRequest('ABC Ltd', '20250101', '20250131', undefined, true);
+        expect(xml).toContain(
+          '<SYSTEM TYPE="Formulae" NAME="VoucherDateRangeFilter">$Date &gt;= $$Date:&quot;1-Jan-2025&quot; ' +
+            'AND $Date &lt;= $$Date:&quot;31-Jan-2025&quot;</SYSTEM>',
+        );
+      });
+
+      it('resolves the correct last day of February in a leap year', () => {
+        const xml = builder.buildVouchersRequest('ABC Ltd', '20280210', '20280215', undefined, true); // 2028 is a leap year
+        expect(xml).toContain('$$Date:&quot;29-Feb-2028&quot;');
+      });
+
+      it('resolves the correct last day of February in a non-leap year', () => {
+        const xml = builder.buildVouchersRequest('ABC Ltd', '20260210', '20260215', undefined, true); // 2026 is not a leap year
+        expect(xml).toContain('$$Date:&quot;28-Feb-2026&quot;');
+      });
     });
   });
 
@@ -355,6 +434,14 @@ describe('EnvelopeBuilder', () => {
     it('scopes to the company', () => {
       const xml = builder.buildVoucherCountProbeRequest('ABC Ltd', '20250101', '20250131');
       expect(xml).toContain('<SVCURRENTCOMPANY>ABC Ltd</SVCURRENTCOMPANY>');
+    });
+
+    it('accepts the same widenDateRangeToFullMonths flag as buildVouchersRequest', () => {
+      const xml = builder.buildVoucherCountProbeRequest('ABC Ltd', '20260405', '20260409', true);
+      expect(xml).toContain(
+        '<SYSTEM TYPE="Formulae" NAME="VoucherDateRangeFilter">$Date &gt;= $$Date:&quot;1-Apr-2026&quot; ' +
+          'AND $Date &lt;= $$Date:&quot;30-Apr-2026&quot;</SYSTEM>',
+      );
     });
   });
 });

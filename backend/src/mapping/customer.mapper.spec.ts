@@ -194,14 +194,97 @@ describe('CustomerMapper', () => {
         ...baseLedger,
         isTdsApplicable: false,
         isTcsApplicable: true,
-        defaultWhatsAppContactLabel: 'Primary Mobile No.',
+        defaultWhatsAppNumber: '+91-9811983459',
         msmeEnterpriseType: 'Micro',
       },
     ]);
     expect(row['Is TDS Deductible']).toBe('No');
     expect(row['Is TCS Applicable']).toBe('Yes');
-    expect(row['Default WhatsApp No']).toBe('Primary Mobile No.');
+    expect(row['Default WhatsApp No']).toBe('+91-9811983459');
     expect(row['MSME Enterprise Type']).toBe('Micro');
+  });
+
+  // Added 2026-11-18 — corrects an earlier bug: this column used to show the
+  // literal label text ("Primary Mobile No.") with no real number. The
+  // actual mobile/empty-CONTACTDETAILS fallback resolution now happens in
+  // the PARSER (see TallyResponseParser.readDefaultWhatsAppNumber's doc
+  // comment and its own dedicated tests in response.parser.spec.ts, e.g.
+  // "3MELECTRO & COMM I (BANGLORE)") — this mapper is just a thin `?? ''`
+  // pass-through of whatever defaultWhatsAppNumber the parser already
+  // resolved, so only that pass-through needs covering here.
+  it('passes the parser\'s already-resolved defaultWhatsAppNumber straight through', () => {
+    const [row] = mapper.toCustomerRows([
+      { ...baseLedger, defaultWhatsAppNumber: '+91-9811983459' },
+    ]);
+    expect(row['Default WhatsApp No']).toBe('+91-9811983459');
+  });
+
+  it('leaves Default WhatsApp No blank rather than fabricating one when the parser resolved none', () => {
+    const [row] = mapper.toCustomerRows([{ ...baseLedger, defaultWhatsAppNumber: null }]);
+    expect(row['Default WhatsApp No']).toBe('');
+  });
+
+  // Real live shape — ARYACORP PRIVATE LIMITED's own additional address
+  // carries a real GSTIN/phone/contact person. Added 2026-11-21: the old
+  // single combined "Additional Addresses" cell was split into separate
+  // Address/City/State/Country/Pincode columns (each its own Excel column,
+  // as explicitly requested) plus "Additional Address Contact Details" for
+  // the label/contact-person/phone/GSTIN/etc. that would otherwise be lost.
+  it('splits the additional address into separate Address/City/State/Country/Pincode columns, with contact/GSTIN details in their own column', () => {
+    const [row] = mapper.toCustomerRows([
+      {
+        ...baseLedger,
+        additionalAddresses: [
+          {
+            addressName: 'ARYACORP PRIVATE LIMITED',
+            address: 'B -108\nSECTOR 62',
+            state: 'Haryana',
+            country: 'India',
+            pincode: '122102',
+            city: null,
+            contactPerson: 'Mr. Sharma',
+            phone: '9560713609',
+            mobile: null,
+            fax: null,
+            email: null,
+            panNumber: null,
+            tinNumber: null,
+            cstNumber: null,
+            gstin: '06AAACA1234B1Z5',
+            gstRegistrationType: 'Regular',
+          },
+        ],
+      },
+    ]);
+    expect(row['Additional Address']).toBe('B -108, SECTOR 62');
+    expect(row['Additional City']).toBe('');
+    expect(row['Additional State']).toBe('Haryana');
+    expect(row['Additional Country']).toBe('India');
+    expect(row['Additional Pincode']).toBe('122102');
+    expect(row['Additional Address Contact Details']).toBe(
+      'ARYACORP PRIVATE LIMITED, Contact: Mr. Sharma, Phone: 9560713609, GSTIN: 06AAACA1234B1Z5',
+    );
+  });
+
+  it('joins multiple additional addresses within each split column, in the same entry order', () => {
+    const [row] = mapper.toCustomerRows([
+      {
+        ...baseLedger,
+        additionalAddresses: [
+          { addressName: 'BRANCH OFFICE:-', address: 'Garhi Road, Village Basai\nGurgaon', city: 'Gurgaon' },
+          { addressName: 'U.P Bo', address: 'Vijay Roadways Compound', city: 'Lucknow' },
+        ],
+      },
+    ]);
+    expect(row['Additional Address']).toBe('Garhi Road, Village Basai, Gurgaon; Vijay Roadways Compound');
+    expect(row['Additional City']).toBe('Gurgaon; Lucknow');
+  });
+
+  it('leaves every Additional * column blank (not a stray "; ") when the ledger has none', () => {
+    const [row] = mapper.toCustomerRows([baseLedger]);
+    expect(row['Additional Address']).toBe('');
+    expect(row['Additional City']).toBe('');
+    expect(row['Additional Address Contact Details']).toBe('');
   });
 
   // Added 2026-11-12 — writes into Zoho's own real "TDS Percentage" column,

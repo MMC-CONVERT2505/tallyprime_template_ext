@@ -103,6 +103,16 @@ const MANIFEST = {
   ttlSeconds: 604_800,
 };
 
+// Every sample voucher type IS its own RESERVEDNAME root (the simple case —
+// nothing renamed) — see full-sync-mapping.service.spec.ts's identical
+// fixture for the renamed/custom-variant case this exists to also handle.
+const SAMPLE_VOUCHER_TYPES = [
+  { name: 'Sales', parent: 'Sales', reservedName: 'Sales' },
+  { name: 'Purchase', parent: 'Purchase', reservedName: 'Purchase' },
+  { name: 'Credit Note', parent: 'Credit Note', reservedName: 'Credit Note' },
+  { name: 'Stock Journal', parent: 'Stock Journal', reservedName: 'Stock Journal' },
+];
+
 function seed(redis: any, overrides: Record<string, unknown | undefined> = {}) {
   const defaults: Record<string, unknown> = {
     MANIFEST,
@@ -110,6 +120,7 @@ function seed(redis: any, overrides: Record<string, unknown | undefined> = {}) {
     LEDGERS: SAMPLE_LEDGERS,
     STOCK_ITEMS: SAMPLE_STOCK_ITEMS,
     COST_CENTRES: SAMPLE_COST_CENTRES,
+    VOUCHER_TYPES: SAMPLE_VOUCHER_TYPES,
     'VOUCHERS:Sales': SAMPLE_INVOICE_VOUCHERS,
     'VOUCHERS:Purchase': SAMPLE_BILL_VOUCHERS,
     'VOUCHERS:Credit Note': SAMPLE_CREDIT_NOTE_VOUCHERS,
@@ -166,11 +177,18 @@ describe('TallyFullSyncExportService', () => {
     const workbook = await loadWorkbook(buffer);
     const names = workbook.worksheets.map((s) => s.name);
 
-    // 11 masters + 4 real voucher types = 15 RAW sheets, + 9 ZOHO sheets.
+    // 11 masters + 4 real voucher types x 1 (voucher-debug-sheets.builder.ts
+    // now returns a single flat "Vouchers" sheet instead of 3 — see that
+    // file's own doc comment) = 15 RAW sheets, + 9 ZOHO sheets.
     expect(names.filter((n) => n.startsWith('RAW '))).toHaveLength(15);
     expect(names.filter((n) => n.startsWith('ZOHO '))).toHaveLength(9);
     expect(names).not.toContain('RAW COMPANY');
     expect(names).not.toContain('RAW VOUCHERS ALL');
+    // Sheet names are truncated to Excel's 31-char limit (sanitizeSheetName)
+    // before the full "... - Vouchers" suffix fits, so assert on the
+    // surviving prefix rather than the exact, truncation-sensitive full
+    // string.
+    expect(names.filter((n) => n.startsWith('RAW VOUCHERS Purchase'))).toHaveLength(1);
 
     // A master with zero cached rows (never populated in this seed) still
     // gets a sheet, with a clear "(no records)" marker instead of a blank

@@ -69,6 +69,32 @@ describe('xml.utils', () => {
     it('takes the first segment for a same-currency quantity/rate breakdown, not the total', () => {
       expect(parseTallyAmount('-₹638667.00 @ ₹ 25/? = -₹ 15966675.00')).toBe(-638667);
     });
+
+    // REAL BUG, found live 2026-11-21 against a real Credit Note (#1,
+    // AJP IMPEX PRIVATE LIMITED (From 25 ), dated 1-Apr-2026): a unit
+    // abbreviation that itself ends with a period ("Pcs.", Tally's own
+    // short form for "Pieces") left its own trailing '.' behind after the
+    // old code's blanket non-numeric strip (a lone '.' survives because
+    // it's a legitimate decimal-point character) — for a value that ALREADY
+    // had its own decimal point, that produced a malformed two-decimal-point
+    // string ("100.00." / "18.00."), which Number() silently turns into
+    // NaN -> null. Two of this voucher's five inventory lines ("Toilet
+    // Roll"/ACTUALQTY "100.00 Pcs.", RATE "18.00/Pcs."; "Tissue Box"/
+    // ACTUALQTY "28.00 Pcs.", RATE "35.00/Pcs.") came back with a real,
+    // Tally-confirmed quantity/rate silently discarded as null, while the
+    // other three lines (unit "can", no trailing period) parsed correctly —
+    // the bug only bites when BOTH the number has its own decimal point AND
+    // the unit ends in '.'.
+    it('parses a quantity/rate whose unit abbreviation itself ends with a period, without colliding with the value\'s own decimal point', () => {
+      expect(parseTallyAmount('100.00 Pcs.')).toBe(100);
+      expect(parseTallyAmount('28.00 Pcs.')).toBe(28);
+      expect(parseTallyAmount('18.00/Pcs.')).toBe(18);
+      expect(parseTallyAmount('35.00/Pcs.')).toBe(35);
+    });
+
+    it('still parses a whole-number quantity with a dot-terminated unit (no decimal point of its own to collide with)', () => {
+      expect(parseTallyAmount('100 Nos.')).toBe(100);
+    });
   });
 
   describe('parseTallyForeignAmount', () => {

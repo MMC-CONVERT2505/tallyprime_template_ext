@@ -167,12 +167,18 @@ export class BillMapper {
     if (voucher.inventoryEntries.length > 0) {
       const lines = voucher.inventoryEntries.map((line) => {
         const item = this.itemIndex.get(line.stockItemName);
-        const tax = deriveIntraStateTax(item?.gstRate ?? null);
+        // Prefer the resolved/cascaded effectiveHsnCode/effectiveGstRate
+        // over the item's own, possibly-null raw field — fixed 2026-11-21,
+        // see StockItemMapper's doc comment for the live-verified "Steel
+        // Dustbin"/"Plastic" example this closes.
+        const effectiveHsnCode = item?.effectiveHsnCode ?? item?.hsnCode ?? null;
+        const effectiveGstRate = item?.effectiveGstRate ?? item?.gstRate ?? null;
+        const tax = deriveIntraStateTax(effectiveGstRate);
         const taxAmount: number | '' =
-          item?.gstRate !== null && item?.gstRate !== undefined && line.amount !== null
-            ? round2(line.amount * (item.gstRate / 100))
+          effectiveGstRate !== null && line.amount !== null
+            ? round2(line.amount * (effectiveGstRate / 100))
             : '';
-        return { line, item, tax, taxAmount };
+        return { line, item, tax, taxAmount, effectiveHsnCode };
       });
 
       const subTotal = round2(lines.reduce((sum, { line }) => sum + (line.amount ?? 0), 0));
@@ -181,7 +187,7 @@ export class BillMapper {
       );
       const total = round2(subTotal + taxTotal);
 
-      return lines.map(({ line, item, tax, taxAmount }) => ({
+      return lines.map(({ line, item, tax, taxAmount, effectiveHsnCode }) => ({
         ...common,
         Account: line.accountLedgerName ?? '',
         'Item Name': line.stockItemName,
@@ -201,7 +207,7 @@ export class BillMapper {
         Balance: total,
         'TDS Percentage': percentageOf(summary.tdsAmount, subTotal),
         'TCS Percentage': percentageOf(summary.tcsAmount, subTotal),
-        'HSN/SAC': item?.hsnCode ?? '',
+        'HSN/SAC': effectiveHsnCode ?? '',
         'ITC Eligibility': itcEligibilityLabel(item?.itcIneligible),
       }));
     }

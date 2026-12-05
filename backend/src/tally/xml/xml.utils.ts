@@ -104,7 +104,28 @@ export function parseTallyAmount(value: unknown): number | null {
   const cleaned = beforeRateBreakdown.replace(/[,\s]/g, '').replace(/[^0-9.\-+]/g, '');
   if (cleaned === '' || cleaned === '-' || cleaned === '+') return null;
 
-  const n = Number(cleaned);
+  // REAL BUG, fixed 2026-11-21: a quantity/rate whose unit abbreviation
+  // itself ends with a period — Tally's own "Pcs."/"Nos."/"Ltr." style units
+  // (VERIFIED live: a real Credit Note's "100.00 Pcs." ACTUALQTY and
+  // "18.00/Pcs." RATE both silently came back null, while sibling lines
+  // using a dot-free unit like "can" parsed fine) — leaves that unit's own
+  // trailing '.' behind after the blanket non-numeric strip above (a lone
+  // '.' is kept because it's a legitimate decimal-point character), turning
+  // a value that already had its own decimal point into a malformed
+  // two-decimal-point string ("100.00." / "18.00."); `Number()` on that is
+  // NaN, silently discarding a real, correctly-fetched value. Only bites
+  // when BOTH are true at once — the number has a decimal point of its own
+  // AND the unit ends in '.' — which is why this went unnoticed: most
+  // sampled quantities/rates fail only one of those two conditions. Re-
+  // extracting just the leading well-formed numeric token (instead of
+  // trusting the whole cleaned string) keeps every previously-working case
+  // identical (a lone trailing '.' with no following digit, e.g. "100
+  // Nos." -> "100.", already parsed fine via Number("100.") === 100) while
+  // fixing this one.
+  const match = cleaned.match(/^[-+]?\d+(?:\.\d+)?/);
+  if (!match) return null;
+
+  const n = Number(match[0]);
   return Number.isFinite(n) ? n : null;
 }
 

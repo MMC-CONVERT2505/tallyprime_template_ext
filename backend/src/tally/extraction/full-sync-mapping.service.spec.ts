@@ -75,12 +75,26 @@ function makeFullSync(redis: any) {
  *  written, reusing the SAME fixtures full-export-pipeline.spec.ts uses
  *  against the real mappers/templates — so row counts here can be
  *  cross-checked against that already-verified suite. */
+/** Every sample voucher type IS its own RESERVEDNAME root (the simple case —
+ *  nothing renamed) unless a test overrides VOUCHER_TYPES itself to exercise
+ *  the rename/custom-variant resolution path. */
+const SAMPLE_VOUCHER_TYPES = [
+  { name: 'Sales', parent: 'Sales', reservedName: 'Sales' },
+  { name: 'Purchase', parent: 'Purchase', reservedName: 'Purchase' },
+  { name: 'Credit Note', parent: 'Credit Note', reservedName: 'Credit Note' },
+  { name: 'Stock Journal', parent: 'Stock Journal', reservedName: 'Stock Journal' },
+];
+
 function seed(redis: any, overrides: Record<string, unknown | undefined> = {}) {
   const defaults: Record<string, unknown> = {
     GROUPS: SAMPLE_GROUPS,
     LEDGERS: SAMPLE_LEDGERS,
     STOCK_ITEMS: SAMPLE_STOCK_ITEMS,
     COST_CENTRES: SAMPLE_COST_CENTRES,
+    VOUCHER_TYPES: SAMPLE_VOUCHER_TYPES,
+    MANIFEST: {
+      voucherTypeBreakdown: { Sales: 1, Purchase: 1, 'Credit Note': 1, 'Stock Journal': 1 },
+    },
     'VOUCHERS:Sales': SAMPLE_INVOICE_VOUCHERS,
     'VOUCHERS:Purchase': SAMPLE_BILL_VOUCHERS,
     'VOUCHERS:Credit Note': SAMPLE_CREDIT_NOTE_VOUCHERS,
@@ -125,6 +139,54 @@ describe('TallyFullSyncMappingService', () => {
 
     // Cached under MAPPED:<key> for a later read.
     expect(await mapping.getMapped(COMPANY, 'COA')).toEqual(result.COA);
+  });
+
+  // Regression test for a real live bug: AJP IMPEX PRIVATE LIMITED (From 25 )
+  // renamed its Sales-behavior voucher type to "Invoice" and created several
+  // further custom variants based on it ("TAX INVOICE", ...) — zero real
+  // vouchers there are literally typed "Sales", so the old literal-name
+  // lookup silently produced an empty Invoice export. Reproduced here with a
+  // company whose Sales-behavior type is named "Invoice" (self-referential
+  // root, RESERVEDNAME "Sales") plus a custom "TAX INVOICE" variant based on
+  // it (RESERVEDNAME "" of its own) — both buckets must be merged into one
+  // Invoice export via VoucherTypeHierarchyResolver, not just the type
+  // literally named "Sales" (which doesn't exist at all for this company).
+  it('merges every real voucher type whose RESERVEDNAME resolves to Sales, not just one literally named "Sales"', async () => {
+    const redis = makeFakeRedis();
+    seed(redis, {
+      VOUCHER_TYPES: [
+        { name: 'Invoice', parent: 'Invoice', reservedName: 'Sales' },
+        { name: 'TAX INVOICE', parent: 'Invoice', reservedName: '' },
+        { name: 'Purchase', parent: 'Purchase', reservedName: 'Purchase' },
+        { name: 'Credit Note', parent: 'Credit Note', reservedName: 'Credit Note' },
+        { name: 'Stock Journal', parent: 'Stock Journal', reservedName: 'Stock Journal' },
+      ],
+      MANIFEST: {
+        voucherTypeBreakdown: {
+          Invoice: 1,
+          'TAX INVOICE': 1,
+          Purchase: 1,
+          'Credit Note': 1,
+          'Stock Journal': 1,
+        },
+      },
+      // Neither bucket is keyed "Sales" — that type doesn't exist here.
+      'VOUCHERS:Sales': undefined,
+      'VOUCHERS:Invoice': SAMPLE_INVOICE_VOUCHERS.slice(0, 2),
+      'VOUCHERS:TAX INVOICE': SAMPLE_INVOICE_VOUCHERS.slice(2),
+    });
+    const mapping = new TallyFullSyncMappingService(
+      makeFullSync(redis),
+      new ExcelGeneratorService(),
+      redis,
+    );
+
+    const result = await mapping.mapAll(COMPANY);
+
+    // Same total row count as the "everything literally named Sales" case
+    // in the first test — just sourced from two merged real buckets instead
+    // of one hardcoded literal name.
+    expect(result.INVOICE.rows).toHaveLength(4);
   });
 
   it('treats a voucher type with no cached snapshot as zero rows, not an error', async () => {

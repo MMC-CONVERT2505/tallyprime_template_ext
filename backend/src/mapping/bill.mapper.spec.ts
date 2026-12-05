@@ -151,6 +151,28 @@ describe('BillMapper', () => {
       ]);
       expect(row['HSN/SAC']).toBe('998314');
     });
+
+    it('uses the resolved/cascaded effectiveHsnCode/effectiveGstRate for an item that inherits its classification from its Stock Group (own hsnCode/gstRate null) — same fix/example as StockItemMapper\'s "Steel Dustbin"/"Plastic" case', () => {
+      const itemIndex = buildStockItemIndex([
+        item({
+          name: 'Steel Dustbin',
+          hsnCode: null,
+          gstRate: null,
+          effectiveHsnCode: '3923',
+          effectiveGstRate: 18,
+        } as any),
+      ]);
+      const mapper = new BillMapper(itemIndex);
+      const [row] = mapper.toBillRows([
+        voucher({
+          inventoryEntries: [
+            { stockItemName: 'Steel Dustbin', quantity: 1, rate: 100, amount: 100, discountPercent: null, accountLedgerName: null },
+          ],
+        }),
+      ]);
+      expect(row['HSN/SAC']).toBe('3923');
+      expect(row['Tax Percentage']).toBe(18);
+    });
   });
 
   describe('service/ledger-only bills (no inventory lines) — regression coverage for the missing-records bug', () => {

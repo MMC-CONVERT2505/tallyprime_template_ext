@@ -44,6 +44,8 @@ describe('StockItemMapper', () => {
       'Alias Name': '',
       Description: 'A widget',
       'HSN/SAC': '',
+      'HSN/SAC Source': '',
+      'GST Rate Source': '',
       Account: '',
       'Purchase Account': '',
       'Inventory Valuation Method': '',
@@ -68,6 +70,36 @@ describe('StockItemMapper', () => {
     });
   });
 
+  it('uses the resolved/cascaded effective HSN/GST classification (and surfaces its source) for an item that inherits from its Stock Group — real live example: Stock Item "Steel Dustbin" (MasterID 6413), own hsnCode/gstRate both null, inherits HSN "3923"/Taxable/18% from its parent Stock Group "Plastic"', () => {
+    const [row] = mapper.toItemRows([
+      item({
+        name: 'Steel Dustbin',
+        masterId: 6413,
+        parent: 'Plastic',
+        hsnCode: null,
+        gstRate: null,
+        gstTaxability: null,
+        effectiveHsnCode: '3923',
+        effectiveGstRate: 18,
+        effectiveGstTaxability: 'Taxable',
+        effectiveHsnSourceName: 'Plastic',
+        effectiveGstSourceName: 'Plastic',
+      } as any),
+    ]);
+    expect(row['HSN/SAC']).toBe('3923');
+    expect(row['HSN/SAC Source']).toBe('Plastic');
+    expect(row['GST Rate Source']).toBe('Plastic');
+    expect(row.Taxable).toBe(true);
+    expect(row['Taxability Type']).toBe('Taxable');
+    expect(row['Intra State Tax Rate']).toBe(18);
+  });
+
+  it('falls back to the item\'s own raw HSN/SAC when it has one of its own (not inheriting) — effective* fields absent entirely, as mapStockItems alone would return', () => {
+    const [row] = mapper.toItemRows([item({ name: 'Own Classification', hsnCode: '3923', gstRate: 18 })]);
+    expect(row['HSN/SAC']).toBe('3923');
+    expect(row['HSN/SAC Source']).toBe('');
+  });
+
   it('maps closingBalance to Stock On Hand — a gap-fill regression test: this field was already fetched from Tally but never written to the template', () => {
     const [row] = mapper.toItemRows([item({ name: 'Widget B', closingBalance: 42 })]);
     expect(row['Stock On Hand']).toBe(42);
@@ -81,6 +113,8 @@ describe('StockItemMapper', () => {
       'Alias Name': '',
       Description: '',
       'HSN/SAC': '',
+      'HSN/SAC Source': '',
+      'GST Rate Source': '',
       Account: '',
       'Purchase Account': '',
       'Inventory Valuation Method': '',

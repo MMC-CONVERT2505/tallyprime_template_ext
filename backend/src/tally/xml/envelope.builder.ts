@@ -277,7 +277,15 @@ export class EnvelopeBuilder {
    *   - LEDMULTIADDRESSLIST.LIST: confirmed real, populated on 62/8,195 real
    *     ledgers (e.g. a genuine "BRANCH OFFICE:-" with its own address/GST
    *     registration type) — Tally's "Set/alter multiple mailing details"
-   *     feature.
+   *     feature. Its own sub-fields need EXPLICIT dotted NATIVEMETHODs
+   *     (added 2026-11-18, see TallyLedger.additionalAddresses' doc
+   *     comment) — a plain LEDMULTIADDRESSLIST.LIST fetch only brings back
+   *     a narrower default subset; state/contactPerson/phone/mobile/fax/
+   *     email/PAN/TIN/CST/GSTIN/city each needed their own line, VERIFIED
+   *     live by diffing a plain fetch against one with these added (the
+   *     extra fields appeared as real, empty tags, not an error) — a
+   *     DIFFERENT nested-list quirk than CONTACTDETAILS.LIST just above,
+   *     whose sub-fields all come through on one plain fetch.
    *   - Searched exhaustively (two real ledgers: one with historical TCS
    *     category data, one with ISTCSAPPLICABLE currently "Yes") for a
    *     "Buyer/Lessee Type" TCS classification field — none found anywhere
@@ -391,6 +399,17 @@ export class EnvelopeBuilder {
         <NATIVEMETHOD>MSMEREGISTRATIONDETAILS.LIST</NATIVEMETHOD>
         <NATIVEMETHOD>CONTACTDETAILS.LIST</NATIVEMETHOD>
         <NATIVEMETHOD>LEDMULTIADDRESSLIST.LIST</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.EMAIL</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.PHONENUMBER</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.MOBILENUMBER</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.FAXNUMBER</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.COUNTRYISDCODE</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.CONTACTPERSON</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.INCOMETAXNUMBER</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.INTERSTATESTNUMBER</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.VATTINNUMBER</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.PARTYGSTIN</NATIVEMETHOD>
+        <NATIVEMETHOD>LEDMULTIADDRESSLIST.CITY</NATIVEMETHOD>
         ${this.alterIdRangeFilterRef(alterIdRange)}
       </COLLECTION>${this.alterIdRangeFormula(alterIdRange)}`;
     return this.buildCollectionRequest(
@@ -833,6 +852,291 @@ export class EnvelopeBuilder {
    * ~601 vouchers before widening returned 13,312 (spanning back to Nov 2020)
    * after — with no code change required. This is an operational/connector-
    * machine setting, not something fixable from this request.
+   *
+   * IRN/IRNACKNO/IRNACKDATE/IRNCANCELLED/IRNCANCELDATE/IRNCANCELREASON/
+   * PRICELEVEL/InvoiceOrderList.List/BASICBUYERNAME/BasicBuyerAddress.List/
+   * CONSIGNEEMAILINGNAME/CONSIGNEEGSTIN/CONSIGNEESTATENAME/
+   * CONSIGNEEPINCODE/CONSIGNEECOUNTRYNAME/DISPATCHFROMNAME/
+   * DispatchFromAddress.List/DISPATCHFROMSTATENAME/DISPATCHFROMPINCODE/
+   * DISPATCHFROMPLACE/TRANSPORTERNAME/BASICFINALDESTINATION/
+   * BASICDUEDATEOFPYMT added 2026-11-16, InvoiceDelNotes.List (+ its two
+   * dotted sub-fields, same reasoning as InvoiceOrderList below) added
+   * 2026-11-17 — see TallyVoucher's matching field doc comments for the
+   * full live verification (a wildcard all-fields probe against this
+   * exact real Invoice, AJP/26-27/6, AlterID 686793, plus a second real
+   * voucher — #473, AlterID 700362 — actually generated against a
+   * delivery note, needed to prove InvoiceDelNotes.List genuinely
+   * resolves at all).
+   *
+   * One live-confirmed quirk worth recording: a plain `<FETCH>InvoiceOrder
+   * List.List</FETCH>` alone came back genuinely EMPTY on a real request
+   * (`<INVOICEORDERLIST.LIST>     </INVOICEORDERLIST.LIST>`) despite this
+   * exact voucher's own wildcard dump showing it populated — the opposite
+   * of the "MasterID doesn't appear under wildcard, must be FETCHed by
+   * name" quirk documented elsewhere in this file. Only resolved once its
+   * two sub-fields were ALSO explicitly FETCHed by their dotted path
+   * (InvoiceOrderList.BasicPurchaseOrderNo/BasicOrderDate) — same pattern
+   * already proven for AllLedgerEntries.GSTOvrdnClassification above, just
+   * not previously known to apply to a plain (non-repeating, non-Ledger/
+   * Inventory) nested list too.
+   *
+   * Explained here in a real TS comment
+   * rather than as a fourth inline XML comment inside the collection body
+   * below — this collection already has three (ConsigneeStateName/
+   * GSTRegistrationType+GSTRegistration/IsReverseChargeApplicable+GSTOvrdn*
+   * above), and buildLedgersRequest's own doc comment already documents a
+   * live-confirmed Tally TDL parser fragility at exactly a third inline
+   * comment in a DIFFERENT collection — not re-tested here, just not
+   * risked.
+   *
+   * AllInventoryEntries.BatchAllocations.List/.GodownName added 2026-11-17
+   * — see TallyInventoryEntry.godown's doc comment. Reference (the flat
+   * voucher-level field, already fetched below) was already being
+   * requested and parsed into TallyVoucher.reference but never actually
+   * surfaced by invoice.mapper.ts — no envelope change was needed for that
+   * one, just wiring the mapper up to data this project already had.
+   * AllInventoryEntries.BasicUserDescription.List (same repeating-string
+   * shape as BasicBuyerAddress.List, no separate sub-field FETCH needed)
+   * and BASICSHIPDOCUMENTNO also added 2026-11-17 — see
+   * TallyInventoryEntry.lineDescription/TallyVoucher.dispatchDocNumber's
+   * doc comments.
+   *
+   * AllLedgerEntries.CategoryAllocations.List (Cost Centre allocation) was
+   * ATTEMPTED 2026-11-18 in 4 separate dotted-FETCH variants and dropped —
+   * see TallyLedgerEntry's doc comment (the floating one at the end of its
+   * interface) for the full empirical finding: this specific two-level-deep
+   * nested list (a list whose own items contain a further nested list) does
+   * not come back via this Collection/FETCH mechanism at all, on any syntax
+   * tried, even though the same data is real and visible via a full native
+   * export. Not re-attempted here without a genuinely new idea — the 4
+   * variants already tried exhaust the obvious syntax space.
+   *
+   * AllLedgerEntries.BillAllocations.List/.Name/.BillType/.BillCreditPeriod
+   * added 2026-11-19 — a REAL BUG FIX, not just new fields. VERIFIED live
+   * against two real vouchers (AJP IMPEX PRIVATE LIMITED (From 25 )) using
+   * EnvelopeBuilder.buildVoucherWildcardProbeRequest
+   * (backend/scripts/voucher-field-probe.ts): with only the plain
+   * `AllLedgerEntries.List` fetch this method already had, a real
+   * BILLALLOCATIONS.LIST entry comes back carrying ONLY its AMOUNT —
+   * NAME/BILLTYPE/BILLCREDITPERIOD are silently absent, the exact same
+   * "a nested list's own default sub-view is narrower than its full native
+   * field set" quirk already documented above for InvoiceOrderList.List.
+   * This means TallyResponseParser.readBillAllocations's `name` field (and
+   * readBillCreditPeriod's BILLCREDITPERIOD read) have likely returned null
+   * on every real voucher ever extracted by this project until now — not a
+   * hypothetical, confirmed by diffing the SAME real Purchase voucher
+   * (AJP/26-27/347) with and without these four explicit dotted FETCHes:
+   * without them, BILLALLOCATIONS.LIST = `{AMOUNT: "46728.00"}`; with them,
+   * `{NAME: "RY/26-27/67", BILLTYPE: "New Ref", BILLCREDITPERIOD: "",
+   * AMOUNT: "46728.00"}`. A second real voucher (Credit Note #1, dated
+   * 1-Apr-2026) confirms BILLTYPE genuinely varies ("Agst Ref" — settling
+   * against a prior invoice "AJP/24-25/2602") and BILLCREDITPERIOD
+   * genuinely populates ("30 Days") once fetched this way — this project's
+   * own prior doc comments calling billCreditPeriodDays/billAllocations
+   * "unverified against a genuinely non-empty case" were an artifact of
+   * this exact fetch gap, not genuinely sparse data.
+   *
+   * EFFECTIVEDATE/PARTYMAILINGNAME/PARTYPINCODE/STATENAME/REFERENCEDATE
+   * added 2026-11-19, VERIFIED live against the same two real vouchers:
+   *   - EFFECTIVEDATE: real, populated on both ("20260501"/"20260401",
+   *     matching each voucher's own Date) — Tally's "Effective Date" row.
+   *   - PARTYMAILINGNAME/PARTYPINCODE/STATENAME: the PARTY's own mailing
+   *     details (distinct from buyer/consignee/dispatch, already fetched
+   *     above) — real, populated on both ("RAYJON ENTERPRISES"/"122004"/
+   *     "Haryana" and "Cargo Flash Infotech Pvt Ltd"/"110001"/"Delhi").
+   *   - REFERENCEDATE: pairs with the already-fetched flat REFERENCE field
+   *     — real, populated on both, and genuinely INDEPENDENT of the
+   *     voucher's own Date on the Credit Note sample ("20250331" vs. the
+   *     voucher's own "20260401"), confirming it's a real second field, not
+   *     an echo.
+   *   - "Supplier Invoice No." (Purchase)/"Reference No." (Credit Note), two
+   *     separate line items in a user-supplied field checklist for this
+   *     project, turned out to be the SAME existing `REFERENCE` field
+   *     viewed under Tally's per-voucher-type display label — confirmed
+   *     live: the real Purchase voucher's REFERENCE value ("RY/26-27/67")
+   *     is exactly what that voucher's own "Supplier Invoice No." row
+   *     shows. A separate "Other Reference" field, also in that same
+   *     checklist, was searched for exhaustively across this voucher's
+   *     ENTIRE native field set (NATIVEMETHOD=*, 729+ tags) — no second
+   *     reference-shaped tag exists anywhere; genuinely the same field
+   *     under a different context-dependent UI label, not a gap.
+   *
+   * Import Details cluster (BillOfEntryNo/BillOfEntryDate/PortCode/
+   * BasicPlaceOfReceipt/BasicPortOfLoading/BasicPortOfDischarge/
+   * BasicShipVesselNo/BasicDestinationCountry), CarrierName, LorryRecptNo/
+   * BillOfLadingNo/BillOfLadingDate, GSTSupplyType, TCSAdjustmentType added
+   * 2026-11-19 — all CONFIRMED REAL (present under a full NATIVEMETHOD=*
+   * dump, no separate dotted FETCH needed — these are plain top-level
+   * scalars, same footing as every other flat voucher field in this
+   * method), but EMPTY on both sampled vouchers (neither is an import
+   * transaction or carries a transporter/TCS entry) — same "real field,
+   * sparse real-world data" category as several already-shipped fields
+   * elsewhere in this file (e.g. TallyLedger.clientCode). Two of these
+   * corrected an earlier best-effort guess: the real fields are
+   * BASICSHIPVESSELNO (not BASICVESSELFLIGHTNO) and BASICDESTINATIONCOUNTRY
+   * (not BASICCOUNTRYOFDESTINATION); BASICPLACEOFRECEIPT/
+   * BASICPORTOFLOADING/BASICPORTOFDISCHARGE were guessed correctly.
+   * CARRIERNAME (not BASICSHIPPEDBY, a separate, also-real "Shipped By"
+   * field) is the correct match for "Carrier Name/Agent". LORRYRECPTNO is
+   * "Bill of Lading/LR-RR No."'s LR-RR half.
+   *
+   * ISEWAYBILLAPPLICABLE/ISEWAYBILLEXCLUDED added 2026-11-19 — VERIFIED
+   * live and POPULATED ("No"/"No" on both sampled vouchers, a real,
+   * meaningful value — not blank) — the best native signal found for
+   * "e-Way Bill Applicability". The deeper EWAYBILLDETAILS.LIST (number/
+   * date/distance/vehicle) remains unresolved: the container is real but
+   * was empty on both samples (neither voucher has an actual e-way bill
+   * generated) — needs a populated real example to verify its sub-field
+   * names, not guessed here.
+   *
+   * GSTNOTEXPORTED added 2026-11-19 — VERIFIED live, POPULATED ("No" on
+   * both, i.e. both HAVE been exported) — the best native signal found for
+   * Tally's displayed "GST Status" (e.g. "Exported"). A wider cluster of
+   * ~20 VCHGSTSTATUSIS-prefixed/VCHSTATUSIS-prefixed boolean flags also
+   * exists and is also populated, but no single flag or combination was confirmed (from just
+   * two samples, both with an identical flag pattern) to reliably
+   * reconstruct Tally's exact displayed label — not wired here to avoid
+   * shipping an unverified synthesis rule; GSTNOTEXPORTED alone is the one
+   * flag with an unambiguous, directly-matching real-world confirmation.
+   *
+   * NOT found despite a full-field live search (both samples, NATIVEMETHOD=*,
+   * 729+/737+ tags each) and explicitly NOT wired: "Other Reference" as a
+   * field distinct from Reference (see above), Mode/Term of Payment, Terms
+   * of Delivery (both already confirmed absent for Sales vouchers
+   * specifically by invoice.mapper.ts; now also independently confirmed
+   * absent for Purchase/Credit Note), "Counter Party Return Signing
+   * Status". Original Invoice No./Date (Credit Note): NOT the top-level
+   * ORIGINALVCHNUMBER/ORIGINALVCHDATE tags (confirmed wrong — blank on a
+   * real Credit Note whose Tally UI shows a populated Original Invoice).
+   *
+   * CORRECTED 2026-11-21, cross-checked directly against a real screenshot
+   * of this exact voucher's own "More Details" screen (the user-supplied
+   * one, not just the raw field dump): the "Original Invoice No. & Date"
+   * row there reads "AJP/25-26/2602" — that is REFERENCE/REFERENCEDATE
+   * (already fetched/wired above as `reference`/`referenceDate`), NOT the
+   * bill allocation's "Agst Ref" NAME this pass's prior note pointed to
+   * (which is a DIFFERENT, also-real value on this same voucher,
+   * "AJP/24-25/2602" — one FY off). The earlier note's REASONING about
+   * REFERENCE's label was right in spirit (this exact field's on-screen
+   * caption is genuinely voucher-type/context-dependent, same as the
+   * Purchase-voucher "Supplier Invoice No." finding just above) but picked
+   * the wrong label for a Credit Note specifically — it reads as "Original
+   * Invoice No. & Date" here, not "Reference No.". The bill allocation NAME
+   * remains real, separately useful data (which specific invoice a bill-
+   * wise settlement is applied against — can differ from the voucher's own
+   * REFERENCE on a Credit Note settling multiple/older invoices), just not
+   * what this particular on-screen label shows. Batch manufacturing/expiry dates:
+   * tried `.BatchAllocations.MfgDate`/`.ExpiryDate` explicitly — NEITHER
+   * tag came back at all (not even empty), the "wrong path entirely" signal
+   * this project's other doc comments already use to distinguish a bad
+   * dotted-FETCH name from a right-but-unpopulated one — needs a real
+   * expiry-tracked batch (the sampled "Primary Batch" is Tally's generic
+   * auto-created fallback, not a dated one) to find the right name.
+   * Per-line HSN/GST override (AllInventoryEntries.AccountingAllocations.
+   * TaxObjectAllocations.List): reachable (returns a valid empty value, no
+   * error) but genuinely EMPTY on a real sampled Purchase line — this
+   * company books GST as whole-voucher ledger entries (e.g. "INPUT CGST @
+   * 9%", already captured via ledgerEntries), not per-inventory-line tax
+   * objects, matching the Purchase voucher screenshot exactly (CGST/SGST
+   * shown as separate ledger rows below the item list, not per-item
+   * columns) — confirms invoice.mapper.ts's existing stock-item-master-join
+   * approach is the right one for this company, not a gap to fix.
+   * AllLedgerEntries.CostTrackAllocations.List: a DIFFERENT, modern-TDL-
+   * named mechanism from the already-ruled-out CategoryAllocations.List
+   * above — confirmed REACHABLE (returns a valid empty value on both
+   * samples, not an error/absent-key), unlike CategoryAllocations.List
+   * which never resolves in any form. Neither sampled voucher has a cost
+   * centre allocated, so its populated shape is still unconfirmed — a
+   * genuinely promising lead for a future pass against a real cost-centre-
+   * tagged voucher, not a re-confirmation of the old "unreachable" finding.
+   *
+   * AllLedgerEntries.Narration added 2026-11-20 — "Additional Descriptions
+   * for Ledgers" re-investigated after the first pass's
+   * AllLedgerEntries.BasicUserDescription.List attempt came back ABSENT on
+   * every entry of a real voucher (this project's own "key genuinely
+   * missing = wrong dotted path" signal), because BASICUSERDESCRIPTION
+   * turns out to be an Inventory-Entry-specific concept, not a Ledger
+   * Entry one. This sibling field — a per-ledger-entry NARRATION distinct
+   * from the voucher's own top-level NARRATION already fetched above — IS
+   * present (not absent) on every entry of two real vouchers (confirmed
+   * via EnvelopeBuilder.buildVoucherWildcardProbeRequest), though null on
+   * all 7 sampled entries across both (this company doesn't fill it in) —
+   * same "real field, sparse real-world data" category as
+   * TallyLedgerEntry.billCreditPeriodDays before this change's own
+   * BILLALLOCATIONS fetch-gap fix. Explained here, not as a fourth inline
+   * XML comment inside the collection body below — this collection already
+   * has three (ConsigneeStateName/GSTRegistrationType+GSTRegistration/
+   * IsReverseChargeApplicable+GSTOvrdn* above), and this file's own
+   * documented TDL-parser fragility at exactly a third inline comment in a
+   * different collection isn't worth risking with a fourth here either.
+   *
+   * Also investigated 2026-11-20, per the same request — Mode/Term of
+   * Payment and Terms of Delivery remain CONFIRMED ABSENT after trying
+   * several additional plausible names (MODEOFPAYMENT/TERMOFPAYMENT/
+   * PAYMENTTERM/TERMSOFPAYMENT/TERMSOFDELIVERY as flat scalars, none
+   * present) — not wired. InvoiceOrderList.List's own deeper sub-fields
+   * (BasicOrderTerms/BasicTermsOfDelivery/BasicTermsOfPayment were tried as
+   * dotted FETCHes) couldn't be tested either way — every real voucher
+   * sampled so far has a genuinely empty InvoiceOrderList.List, so Tally
+   * never had a populated entry to return sub-fields FROM; still open,
+   * needs a real voucher with an actual order reference to resolve.
+   *
+   * "Other Reference" — RESOLVED 2026-11-20. OTHERREFERENCE as a direct
+   * field name doesn't exist, but a server-side-filtered recon
+   * (`$BASICORDERREF <> ""` across the WHOLE connected period, not just one
+   * sample) found 9 real matches, including Invoice AJP/26-27/165's
+   * BASICORDERREF = "Invoice for the Month of March 26" — a free-text
+   * sentence, not an order number, on a voucher whose own REFERENCE field
+   * is genuinely blank. This confirms BASICORDERREF ("Basic Order
+   * Reference" — an internal/historical Tally name, not a literal order
+   * number field) IS the real, separate "Other Reference" the user's
+   * checklist always listed alongside "Reference No."/"Supplier Invoice
+   * No." as a distinct item — two genuinely different fields, not one
+   * mislabeled twice. PARTYORDERNO/PARTYORDERDATE were also found as real,
+   * self-descriptive fields in the same recon pass (confirmed present, but
+   * blank on every sample checked so far) — wired alongside it.
+   *
+   * e-Way Bill deeper fields (number/date/distance/vehicle,
+   * EWAYBILLDETAILS.LIST's own sub-fields) remain unresolved for an even
+   * stronger reason after a second, wider pass 2026-11-20: a server-side-
+   * filtered recon (`$ISEWAYBILLAPPLICABLE = "Yes"`) across the ENTIRE
+   * connected period (not a sampled week) found ZERO matches company-wide,
+   * and requesting Tally's own named e-Way Bill report directly
+   * (REQUESTDESC/REPORTNAME = "e-Way Bill"/"E-Way Bill"/"Multi e-Way
+   * Bill"/"e-Way Bill Report") returned Tally's own explicit "Could not
+   * find Report" error for all four — this company's connected Tally
+   * genuinely has no e-way-bill-applicable voucher and no such named
+   * report, not a request/tooling gap.
+   *
+   * SHIPPINGBILLNO/SHIPPINGBILLDATE added 2026-11-24 for a user-supplied
+   * Debit Note field checklist's "Shipping Bill No" item — VERIFIED real
+   * (present, not absent, under a full NATIVEMETHOD=* dump) across all 12
+   * real Debit Notes on AJP IMPEX PRIVATE LIMITED (From 25 ) sampled for
+   * May 2026, including DN/26-27/5 (the exact voucher — Lemon Tree Hotel,
+   * Tissue Paper 1 Ply/Tissue Refill — from the user's own Tally
+   * screenshot), but empty on every one of them: this company's Debit
+   * Notes are domestic adjustments, not export shipments, so this field
+   * genuinely has nothing to show — same "real field, sparse real-world
+   * data" category as billOfEntryNumber/portOfLoading/etc. above, not a
+   * gap in this fetch.
+   *
+   * Also while investigating that same user-supplied checklist, two items
+   * assumed to need new fields turned out to already be covered, VERIFIED
+   * live against that exact DN/26-27/5 voucher (cross-checked character-
+   * for-character against the user's own screenshot of its "More Details"
+   * screen):
+   *   - "Original Invoice No. & Date" AND "Supplier's Debit/Credit Note
+   *     Details" both read "459" on screen — BOTH resolve to the same
+   *     already-fetched REFERENCE field (TallyVoucher.reference = "459"),
+   *     confirming (for a Debit Note specifically, not just the Credit
+   *     Note case already documented above) that Tally reuses this one
+   *     field under more than one on-screen caption depending on voucher
+   *     type/context — not two separate fields, and not a gap.
+   *   - "e-Invoice Details" reads "132627183227855" on screen — exactly
+   *     IRNACKNO (TallyVoucher.irnAckNumber), already fetched above.
+   *   - "GST Registration Details" ("Haryana Registration") and "Effective
+   *     Date" ("11-5-2026") also matched GSTREGISTRATION/EFFECTIVEDATE
+   *     exactly, both already fetched above.
    */
   buildVouchersRequest(
     company: string,
@@ -842,6 +1146,9 @@ export class EnvelopeBuilder {
     // call-site/signature stability; see doc comment above for why it's not
     // threaded into the request itself.
     voucherType?: string,
+    // See dateRangeFormula's doc comment — only TransactionExtractionService.
+    // fetchVouchersSafely's retry-on-suspiciously-empty path passes `true`.
+    widenDateRangeToFullMonths = false,
   ): string {
     const collection = `
       <COLLECTION NAME="Vouchers In Range" ISINITIALIZE="Yes">
@@ -904,12 +1211,165 @@ export class EnvelopeBuilder {
         <FETCH>AllLedgerEntries.List</FETCH>
         <FETCH>AllLedgerEntries.GSTOvrdnClassification</FETCH>
         <FETCH>AllLedgerEntries.GSTOvrdnIneligibleITC</FETCH>
+        <FETCH>AllLedgerEntries.Narration</FETCH>
         <FETCH>AllInventoryEntries.List</FETCH>
         <FETCH>AllInventoryEntries.GSTOvrdnClassification</FETCH>
         <FETCH>AllInventoryEntries.GSTOvrdnIneligibleITC</FETCH>
+        <FETCH>IRN</FETCH>
+        <FETCH>IRNACKNO</FETCH>
+        <FETCH>IRNACKDATE</FETCH>
+        <FETCH>IRNCANCELLED</FETCH>
+        <FETCH>IRNCANCELDATE</FETCH>
+        <FETCH>IRNCANCELREASON</FETCH>
+        <FETCH>IRNCANCELCODE</FETCH>
+        <FETCH>PRICELEVEL</FETCH>
+        <FETCH>InvoiceOrderList.List</FETCH>
+        <FETCH>InvoiceOrderList.BasicPurchaseOrderNo</FETCH>
+        <FETCH>InvoiceOrderList.BasicOrderDate</FETCH>
+        <FETCH>BASICBUYERNAME</FETCH>
+        <FETCH>BasicBuyerAddress.List</FETCH>
+        <FETCH>CONSIGNEEMAILINGNAME</FETCH>
+        <FETCH>CONSIGNEEGSTIN</FETCH>
+        <FETCH>CONSIGNEESTATENAME</FETCH>
+        <FETCH>CONSIGNEEPINCODE</FETCH>
+        <FETCH>CONSIGNEECOUNTRYNAME</FETCH>
+        <FETCH>DISPATCHFROMNAME</FETCH>
+        <FETCH>DispatchFromAddress.List</FETCH>
+        <FETCH>DISPATCHFROMSTATENAME</FETCH>
+        <FETCH>DISPATCHFROMPINCODE</FETCH>
+        <FETCH>DISPATCHFROMPLACE</FETCH>
+        <FETCH>TRANSPORTERNAME</FETCH>
+        <FETCH>BASICFINALDESTINATION</FETCH>
+        <FETCH>BASICDUEDATEOFPYMT</FETCH>
+        <FETCH>InvoiceDelNotes.List</FETCH>
+        <FETCH>InvoiceDelNotes.BasicShipDeliveryNote</FETCH>
+        <FETCH>InvoiceDelNotes.BasicShippingDate</FETCH>
+        <FETCH>AllInventoryEntries.BatchAllocations.List</FETCH>
+        <FETCH>AllInventoryEntries.BatchAllocations.GodownName</FETCH>
+        <FETCH>AllInventoryEntries.BatchAllocations.BatchName</FETCH>
+        <FETCH>AllInventoryEntries.BasicUserDescription.List</FETCH>
+        <FETCH>BASICSHIPDOCUMENTNO</FETCH>
+        <FETCH>AllLedgerEntries.BillAllocations.List</FETCH>
+        <FETCH>AllLedgerEntries.BillAllocations.Name</FETCH>
+        <FETCH>AllLedgerEntries.BillAllocations.BillType</FETCH>
+        <FETCH>AllLedgerEntries.BillAllocations.BillCreditPeriod</FETCH>
+        <FETCH>EFFECTIVEDATE</FETCH>
+        <FETCH>PARTYMAILINGNAME</FETCH>
+        <FETCH>PARTYPINCODE</FETCH>
+        <FETCH>STATENAME</FETCH>
+        <FETCH>REFERENCEDATE</FETCH>
+        <FETCH>BILLOFENTRYNO</FETCH>
+        <FETCH>BILLOFENTRYDATE</FETCH>
+        <FETCH>PORTCODE</FETCH>
+        <FETCH>BASICPLACEOFRECEIPT</FETCH>
+        <FETCH>BASICPORTOFLOADING</FETCH>
+        <FETCH>BASICPORTOFDISCHARGE</FETCH>
+        <FETCH>BASICSHIPVESSELNO</FETCH>
+        <FETCH>BASICDESTINATIONCOUNTRY</FETCH>
+        <FETCH>CARRIERNAME</FETCH>
+        <FETCH>LORRYRECPTNO</FETCH>
+        <FETCH>BILLOFLADINGNO</FETCH>
+        <FETCH>BILLOFLADINGDATE</FETCH>
+        <FETCH>ISEWAYBILLAPPLICABLE</FETCH>
+        <FETCH>ISEWAYBILLEXCLUDED</FETCH>
+        <FETCH>GSTSUPPLYTYPE</FETCH>
+        <FETCH>TCSADJUSTMENTTYPE</FETCH>
+        <FETCH>GSTNOTEXPORTED</FETCH>
+        <FETCH>COSTCENTRENAME</FETCH>
+        <FETCH>ADDRESS.List</FETCH>
+        <FETCH>CONSIGNEECITY</FETCH>
+        <FETCH>BASICORDERREF</FETCH>
+        <FETCH>PARTYORDERNO</FETCH>
+        <FETCH>PARTYORDERDATE</FETCH>
+        <FETCH>SHIPPINGBILLNO</FETCH>
+        <FETCH>SHIPPINGBILLDATE</FETCH>
         <FILTER>VoucherDateRangeFilter</FILTER>
-      </COLLECTION>${this.dateRangeFormula(fromDate, toDate)}`;
+      </COLLECTION>${this.dateRangeFormula(fromDate, toDate, widenDateRangeToFullMonths)}`;
     return this.buildCollectionRequest('Vouchers In Range', collection, company);
+  }
+
+  /**
+   * DISCOVERY-ONLY — never substituted for buildVouchersRequest's own
+   * explicit <FETCH> list above. A `TYPE=Voucher` Collection with
+   * `<NATIVEMETHOD>*</NATIVEMETHOD>` instead of a fixed field list, so a
+   * real voucher's FULL native field set (every tag Tally is willing to
+   * emit for it, including ones nobody has thought to FETCH by name yet)
+   * comes back in one response. This is the mechanism behind every
+   * "VERIFIED live via a wildcard NATIVEMETHOD=* probe" doc comment
+   * elsewhere in this file (Company/Ledger/StockItem/StockGroup) — those
+   * were each produced by a bespoke one-off request; this is the first time
+   * that pattern is captured as a reusable method instead of being
+   * hand-rolled again for Voucher specifically.
+   *
+   * Narrowed to a small, specific slice via the SAME date-range <FILTER>
+   * mechanism buildVouchersRequest already uses (dateRangeFormula), plus two
+   * NEW optional filters (voucherType/voucherNumber) so a probe can target
+   * one exact real voucher instead of pulling a whole date range at
+   * wildcard-field cost. Multiple <FILTER> tags on one Collection AND
+   * together (same multi-filter convention already proven for the AlterID-
+   * range + date-range combination elsewhere in this project).
+   *
+   * Intentionally NOT used by TransactionExtractionService or any other
+   * production code path — wildcard-fetching every voucher in a real date
+   * range would be far more expensive than the lean, explicit FETCH list,
+   * and its only purpose is one-off field discovery (see
+   * backend/scripts/voucher-field-probe.ts).
+   */
+  buildVoucherWildcardProbeRequest(
+    company: string,
+    fromDate: string,
+    toDate: string,
+    voucherType?: string,
+    voucherNumber?: string,
+    // Dotted-path fields to FETCH explicitly alongside NATIVEMETHOD=* — e.g.
+    // 'AllLedgerEntries.List', 'OrigInvoiceDetails.List'. VERIFIED live
+    // 2026-11-19 against real Purchase/Credit Note vouchers that
+    // NATIVEMETHOD=* does NOT cascade into every nested `.LIST` container's
+    // own content: ALLLEDGERENTRIES.LIST/ALLINVENTORYENTRIES.LIST didn't
+    // appear as keys AT ALL under a bare wildcard fetch, and
+    // ORIGINVOICEDETAILS.LIST appeared as a key but with zero entries even
+    // on a voucher whose Tally UI visibly shows a populated Original Invoice
+    // No./Date — same "a nested list needs its own explicit dotted FETCH"
+    // quirk buildVouchersRequest's own doc comment already documents for
+    // InvoiceOrderList.List. This parameter exists so a probe can supply
+    // whichever nested list it's currently trying to expand, without a new
+    // EnvelopeBuilder method per list.
+    extraFetchFields: string[] = [],
+  ): string {
+    const filters = ['<FILTER>VoucherDateRangeFilter</FILTER>'];
+    let extraFormulas = '';
+    if (voucherType) {
+      filters.push('<FILTER>VoucherTypeNameFilter</FILTER>');
+      extraFormulas += this.voucherTypeNameFormula(voucherType);
+    }
+    if (voucherNumber) {
+      filters.push('<FILTER>VoucherNumberFilter</FILTER>');
+      extraFormulas += this.voucherNumberFormula(voucherNumber);
+    }
+    const extraFetches = extraFetchFields.map((f) => `<FETCH>${escapeXml(f)}</FETCH>`);
+    const collection = `
+      <COLLECTION NAME="Voucher Wildcard Probe" ISINITIALIZE="Yes">
+        <TYPE>Voucher</TYPE>
+        <NATIVEMETHOD>*</NATIVEMETHOD>
+        ${extraFetches.join('\n        ')}
+        ${filters.join('\n        ')}
+      </COLLECTION>${this.dateRangeFormula(fromDate, toDate)}${extraFormulas}`;
+    return this.buildCollectionRequest('Voucher Wildcard Probe', collection, company);
+  }
+
+  /** Sibling to dateRangeFormula/alterIdRangeFormula — same escaped-string-
+   *  literal convention, just equality instead of a range. */
+  private voucherTypeNameFormula(voucherType: string): string {
+    const formula = `$VoucherTypeName = "${voucherType}"`;
+    return `
+      <SYSTEM TYPE="Formulae" NAME="VoucherTypeNameFilter">${escapeXml(formula)}</SYSTEM>`;
+  }
+
+  /** Sibling to voucherTypeNameFormula above. */
+  private voucherNumberFormula(voucherNumber: string): string {
+    const formula = `$VoucherNumber = "${voucherNumber}"`;
+    return `
+      <SYSTEM TYPE="Formulae" NAME="VoucherNumberFilter">${escapeXml(formula)}</SYSTEM>`;
   }
 
   /**
@@ -926,37 +1386,136 @@ export class EnvelopeBuilder {
    * AlterID-based master batching, applied here to the one axis (date) that
    * actually matters for Vouchers.
    */
-  buildVoucherCountProbeRequest(company: string, fromDate: string, toDate: string): string {
+  buildVoucherCountProbeRequest(
+    company: string,
+    fromDate: string,
+    toDate: string,
+    widenDateRangeToFullMonths = false,
+  ): string {
     const collection = `
       <COLLECTION NAME="Vouchers In Range" ISINITIALIZE="Yes">
         <TYPE>Voucher</TYPE>
         <FETCH>Date</FETCH>
         <FETCH>VoucherTypeName</FETCH>
         <FILTER>VoucherDateRangeFilter</FILTER>
-      </COLLECTION>${this.dateRangeFormula(fromDate, toDate)}`;
+      </COLLECTION>${this.dateRangeFormula(fromDate, toDate, widenDateRangeToFullMonths)}`;
     return this.buildCollectionRequest('Vouchers In Range', collection, company);
   }
 
   /**
    * The named TDL formula buildVouchersRequest's <FILTER> resolves against —
-   * inclusive both ends. `$$Date:"D-Mon-YYYY"` is the one literal-construction
-   * syntax confirmed live to actually produce a comparable Date value on this
-   * TallyPrime build: `$$Date:<yyyymmdd-as-number>` and
-   * `$$YYYYMMDD:$Date >= "<yyyymmdd>"` (a plain string compared against a
-   * formatter's output) both silently matched zero rows — no LINEERROR, the
-   * FILTER just evaluated false for everything. A bare quoted string with no
-   * `$$Date:` conversion at all (`$Date >= "1-Apr-2026"`) went the opposite
-   * wrong way: a Date-vs-String type mismatch that Tally silently drops
-   * instead of erroring on, so the FILTER has no effect and every row comes
-   * back — the most dangerous failure mode of the three, since it looks
-   * identical to "no filter requested" rather than failing loudly.
+   * inclusive both ends, AFTER `snapToMonthBounds` below has widened
+   * fromDate/toDate out to full calendar months. `$$Date:"D-Mon-YYYY"` is
+   * the one literal-construction syntax confirmed live to actually produce a
+   * comparable Date value on this TallyPrime build: `$$Date:<yyyymmdd-as-
+   * number>` and `$$YYYYMMDD:$Date >= "<yyyymmdd>"` (a plain string compared
+   * against a formatter's output) both silently matched zero rows — no
+   * LINEERROR, the FILTER just evaluated false for everything. A bare quoted
+   * string with no `$$Date:` conversion at all (`$Date >= "1-Apr-2026"`)
+   * went the opposite wrong way: a Date-vs-String type mismatch that Tally
+   * silently drops instead of erroring on, so the FILTER has no effect and
+   * every row comes back — the most dangerous failure mode of the three,
+   * since it looks identical to "no filter requested" rather than failing
+   * loudly.
+   *
+   * MONTH-SNAPPING added 2026-11-24 — a FOURTH, independent silent-failure
+   * mode of this same `$Date >=/<=` mechanism, found live against a real
+   * company (AJP IMPEX PRIVATE LIMITED (From 25 )) while investigating a
+   * user report that a specific real Debit Note (DN/26-27/5, dated
+   * 11-May-2026, 2 real inventory lines — Tissue Paper 1 Ply/Tissue Refill,
+   * matching the user's own Tally screenshot exactly) wasn't extracting
+   * correctly. VERIFIED via `buildVoucherWildcardProbeRequest` against the
+   * live company, repeated across more than a dozen combinations (results
+   * fully reproducible, not flaky/timing-dependent — re-running the exact
+   * same failing query 3x in a row with 5s pauses between each still failed
+   * 3/3 times):
+   *   - `fromDate=20260501, toDate=20260531` (the real month, both ends on
+   *     calendar-month boundaries): correctly returns all 12 real Debit
+   *     Notes, each with its true inventory-line count (DN/26-27/5 -> 2
+   *     lines; DN/26-27/8 -> 16 lines) once AllInventoryEntries.List is
+   *     explicitly FETCHed (see buildVouchersRequest's own FETCH list,
+   *     unchanged by this fix).
+   *   - ANY toDate that is NOT the last calendar day of its month —
+   *     `20260530`, `20260524`, `20260512`, `20260511` (even reusing the
+   *     exact SAME fromDate that worked above) — makes the WHOLE query
+   *     return ZERO vouchers, silently, with a valid (non-error) envelope.
+   *     Confirmed independent of range width (a 1-day, 2-day, 14-day, and
+   *     21-day range all failed this way) and independent of which month
+   *     (April 2026's own real 3 Debit Notes vanish the same way when
+   *     toDate=20260420 instead of the correct 20260430).
+   *   - fromDate that is not the 1st of its month does NOT trigger the same
+   *     all-or-nothing failure, but is NOT reliably exact either: it appears
+   *     to get rounded/widened backward rather than excluding the partial
+   *     month (e.g. `from=20260511,to=20260531` returned 15 — MORE than the
+   *     12 real Debit Notes that exist in the whole of May, consistent with
+   *     April's 3 leaking back in). Snapping fromDate down too, rather than
+   *     trying to rely on it being "mostly fine," avoids depending on that
+   *     undocumented rounding behavior at all.
+   *   - This is a genuinely SEPARATE failure mode from the three already
+   *     documented above (which are about $$Date literal SYNTAX); this one
+   *     reproduces with the exact same, already-correct `$$Date:"D-Mon-
+   *     YYYY"` syntax and only depends on which calendar day the literal
+   *     names. Not explained by Tally's documented "bounded by the
+   *     connected session's Current Period" ceiling either (see
+   *     buildVouchersRequest's own doc comment on that, separate, known
+   *     limitation) — every date involved here sits well inside a period
+   *     that demonstrably has reachable data (the exact same month, queried
+   *     with its correct boundary, returns results).
+   *
+   * Fix: callers that hit this failure mode (TransactionExtractionService —
+   * see its fetchVouchersSafely doc comment) RETRY once with `widen: true`,
+   * which widens the literal dates sent to Tally out to the full enclosing
+   * calendar month(s) via `snapToMonthBounds` — a widened request can
+   * therefore only come back as a SUPERSET of the true answer, never a
+   * subset, regardless of whatever this engine's exact internal rule
+   * actually is. The caller then clips the parsed results back down to the
+   * exact originally-requested [fromDate, toDate] client-side before
+   * returning — the same "don't trust this server-side filter's precision,
+   * verify independently" pattern this class already applies to
+   * VOUCHERTYPENAME (see TransactionExtractionService.filterByVoucherType's
+   * doc comment for that precedent, confirmed live the same way).
+   *
+   * `widen` defaults to false (the exact literal dates, unchanged from
+   * before this fix) rather than widening unconditionally — an EARLIER
+   * version of this fix always widened, and was reverted the same day after
+   * live testing showed its real cost: a single ad-hoc "one specific day"
+   * Direct Tally query against a real company (AJP IMPEX) ballooned into
+   * fetching an entire month of EVERY voucher type (86.5MB of XML, 48s on
+   * the wire, 5+ minutes just to parse on this project's own worker thread)
+   * to answer what should be a sub-second lookup — unacceptable for the
+   * dominant case (a request that was never actually affected by this bug
+   * in the first place). Widening is now reserved for the RETRY path only,
+   * which only fires when a request has already come back suspiciously
+   * empty — see fetchVouchersSafely.
    */
-  private dateRangeFormula(fromDate: string, toDate: string): string {
+  private dateRangeFormula(fromDate: string, toDate: string, widen = false): string {
+    const { from, to } = widen ? this.snapToMonthBounds(fromDate, toDate) : { from: fromDate, to: toDate };
     const formula =
-      `$Date >= $$Date:"${this.toTallyDateLiteral(fromDate)}" AND ` +
-      `$Date <= $$Date:"${this.toTallyDateLiteral(toDate)}"`;
+      `$Date >= $$Date:"${this.toTallyDateLiteral(from)}" AND ` +
+      `$Date <= $$Date:"${this.toTallyDateLiteral(to)}"`;
     return `
       <SYSTEM TYPE="Formulae" NAME="VoucherDateRangeFilter">${escapeXml(formula)}</SYSTEM>`;
+  }
+
+  /**
+   * Widens [fromDate, toDate] (YYYYMMDD) out to the 1st of fromDate's month
+   * and the last real calendar day of toDate's month — see
+   * dateRangeFormula's doc comment for why. Pure calendar math (handles
+   * every month length, including leap-February, via "day 0 of next month"
+   * rather than a hardcoded days-per-month table).
+   */
+  private snapToMonthBounds(fromDate: string, toDate: string): { from: string; to: string } {
+    const fromYear = Number(fromDate.slice(0, 4));
+    const fromMonth = Number(fromDate.slice(4, 6));
+    const toYear = Number(toDate.slice(0, 4));
+    const toMonth = Number(toDate.slice(4, 6));
+
+    const from = `${String(fromYear).padStart(4, '0')}${String(fromMonth).padStart(2, '0')}01`;
+    // JS Date "day 0 of next month" == last day of the target month;
+    // constructing via UTC avoids any local-timezone off-by-one.
+    const lastDay = new Date(Date.UTC(toYear, toMonth, 0)).getUTCDate();
+    const to = `${String(toYear).padStart(4, '0')}${String(toMonth).padStart(2, '0')}${String(lastDay).padStart(2, '0')}`;
+    return { from, to };
   }
 
   /** YYYYMMDD -> Tally's own `$$Date:"D-Mon-YYYY"` literal syntax (English

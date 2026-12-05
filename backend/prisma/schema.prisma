@@ -47,6 +47,16 @@ enum ExtractionType {
   /// 20260808130000_remove_create_ledger_write for that pattern), which
   /// wasn't worth doing for 14 rows of retired job history.
   LEDGER_GROUPS
+  /// Added 2026-11-17 at the user's request — Tally Direct's own "Invoice"
+  /// function, so the Zoho-mapped Invoice.xlsx export (InvoiceMapper, see
+  /// invoice.mapper.ts's doc comment for the full field list) no longer
+  /// requires running a Full Sync first. Same "derived, computed on this
+  /// backend" shape as COA/CUSTOMER/VENDOR, but sourced from
+  /// Vouchers+VoucherTypes+StockItems instead of Ledgers+Groups — see
+  /// extraction-action.map.ts's DERIVED_VOUCHER_TYPES doc comment and
+  /// ExtractionsProcessor.dispatchDerivedVouchers. Local-mode only, same
+  /// reason as the Ledgers+Groups derived types.
+  INVOICE
 }
 
 enum ExtractionStatus {

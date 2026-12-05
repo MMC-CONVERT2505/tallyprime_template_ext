@@ -155,6 +155,7 @@ describe('TallyResponseParser', () => {
         msmeUdyamRegistrationNumber: null,
         msmeActivityType: null,
         defaultWhatsAppContactLabel: null,
+        defaultWhatsAppNumber: null,
         additionalAddresses: [],
         currencyCode: 'INR',
       };
@@ -538,10 +539,13 @@ describe('TallyResponseParser', () => {
       expect(ledger.msmeActivityType).toBe('Manufacturing');
     });
 
-    // CONTACTDETAILS.LIST is NOT a second phone number — it marks WHICH of
-    // this ledger's other contact fields is flagged as the default WhatsApp
-    // contact (real ledger "1000 Ltr Plasto Tank 4 Layer", MasterID 16050).
-    it('reads the default WhatsApp contact LABEL from CONTACTDETAILS.LIST, not a phone number', () => {
+    // CONTACTDETAILS.LIST's NAME is a label (e.g. "Primary Mobile No.") that
+    // marks WHICH of this ledger's other contact fields is flagged as the
+    // default WhatsApp contact — real ledger "1000 Ltr Plasto Tank 4 Layer",
+    // MasterID 16050, genuinely has a blank PHONENUMBER of its own (unlike
+    // the real populated case below — see TallyLedger.defaultWhatsAppNumber's
+    // doc comment for the live correction this distinction fixes).
+    it('reads the default WhatsApp contact LABEL from CONTACTDETAILS.LIST; leaves defaultWhatsAppNumber null when PHONENUMBER is genuinely blank', () => {
       const xml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
         '<LEDGER><NAME>1000 Ltr Plasto Tank 4 Layer</NAME>' +
@@ -556,7 +560,98 @@ describe('TallyResponseParser', () => {
         '</COLLECTION></DATA></BODY></ENVELOPE>';
       const [withDefault, withoutDefault] = parser.mapLedgers(xml);
       expect(withDefault.defaultWhatsAppContactLabel).toBe('Primary Mobile No.');
+      expect(withDefault.defaultWhatsAppNumber).toBeNull();
       expect(withoutDefault.defaultWhatsAppContactLabel).toBeNull();
+      expect(withoutDefault.defaultWhatsAppNumber).toBeNull();
+    });
+
+    // Added 2026-11-18 — folds the ledger.mobile fallback directly into
+    // the parser (previously lived only in the Zoho mapper layer, so Tally
+    // Direct's own raw Customer/Vendor export never saw it). Real live
+    // shape: an explicit "Primary Mobile No." label with a blank own
+    // PHONENUMBER, but this ledger's own LEDGERMOBILE is set.
+    it('falls back to this ledger\'s own LEDGERMOBILE for the literal "Primary Mobile No." label when the contact has no number of its own', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>Has Mobile</NAME>' +
+        '<LEDGERMOBILE>9876543210</LEDGERMOBILE>' +
+        '<CONTACTDETAILS.LIST>' +
+        '<NAME>Primary Mobile No.</NAME><PHONENUMBER/><COUNTRYISDCODE>+91</COUNTRYISDCODE>' +
+        '<ISDEFAULTWHATSAPPNUM>Yes</ISDEFAULTWHATSAPPNUM>' +
+        '</CONTACTDETAILS.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.defaultWhatsAppNumber).toBe('9876543210');
+    });
+
+    // Real live shape — "3MELECTRO & COMM I (BANGLORE)", MasterID 2569:
+    // CONTACTDETAILS.LIST is completely empty (never touched at all), yet
+    // Tally's own Ledger Alteration screen still shows "Default WhatsApp
+    // No.: Primary Mobile No. (+91-9886662075)" — Tally's own implicit
+    // default, applied with no explicit record written.
+    it('falls back to LEDGERMOBILE when CONTACTDETAILS.LIST is completely empty — Tally\'s own implicit default', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>3MELECTRO &amp; COMM I (BANGLORE)</NAME>' +
+        '<LEDGERMOBILE>9886662075</LEDGERMOBILE>' +
+        '<CONTACTDETAILS.LIST>   </CONTACTDETAILS.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.defaultWhatsAppContactLabel).toBeNull();
+      expect(ledger.defaultWhatsAppNumber).toBe('9886662075');
+    });
+
+    // Real live shape — RICO AUTO INDUSTRIES LTD., MasterID 5266: the
+    // CONTACTDETAILS entry's own PHONENUMBER IS populated here (contrary to
+    // the "always blank" assumption the test above's fixture models), and
+    // matches exactly what Tally's own Ledger Alteration screen shows:
+    // "Default WhatsApp No.: Primary Mobile No. (+91-0124-2824000)".
+    it('resolves defaultWhatsAppNumber from the contact entry\'s own PHONENUMBER+COUNTRYISDCODE when populated', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>RICO AUTO INDUSTRIES LTD.</NAME>' +
+        '<CONTACTDETAILS.LIST>' +
+        '<NAME>Primary Mobile No.</NAME><PHONENUMBER>0124-2824000</PHONENUMBER>' +
+        '<COUNTRYISDCODE>+91</COUNTRYISDCODE><ISDEFAULTWHATSAPPNUM>Yes</ISDEFAULTWHATSAPPNUM>' +
+        '</CONTACTDETAILS.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.defaultWhatsAppNumber).toBe('+91-0124-2824000');
+    });
+
+    // Real live shape — a user typed the number directly into the contact's
+    // NAME field instead of a separate PHONENUMBER (confirmed on several
+    // real ledgers, e.g. one literally named "9958505143").
+    it('resolves defaultWhatsAppNumber from the label itself when it already looks like a bare number', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>ADITYA SALES ( DS )</NAME>' +
+        '<CONTACTDETAILS.LIST>' +
+        '<NAME>9958505143</NAME><COUNTRYISDCODE>+91</COUNTRYISDCODE>' +
+        '<ISDEFAULTWHATSAPPNUM>Yes</ISDEFAULTWHATSAPPNUM>' +
+        '</CONTACTDETAILS.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.defaultWhatsAppNumber).toBe('9958505143');
+    });
+
+    it('leaves defaultWhatsAppNumber null for a real person\'s name with no PHONENUMBER of its own, rather than treating the name as a number', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>3F RETAIL PRIVATE LIMITED</NAME>' +
+        '<CONTACTDETAILS.LIST>' +
+        '<NAME>Saurabhh Sharma</NAME>' +
+        '<ISDEFAULTWHATSAPPNUM>Yes</ISDEFAULTWHATSAPPNUM>' +
+        '</CONTACTDETAILS.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.defaultWhatsAppContactLabel).toBe('Saurabhh Sharma');
+      expect(ledger.defaultWhatsAppNumber).toBeNull();
     });
 
     it('reads DEFAULTTRANSACTIONTYPE from the same PAYMENTDETAILS.LIST entry as bankName/ifscCode (real ledger "3C SALES & SERVICE PRIVATE LIMITED", MasterID 2566)', () => {
@@ -600,12 +695,59 @@ describe('TallyResponseParser', () => {
         '</LEDGER>' +
         '</COLLECTION></DATA></BODY></ENVELOPE>';
       const [withLedger] = parser.mapLedgers(withBranches);
-      expect(withLedger.additionalAddresses).toEqual([
+      expect(withLedger.additionalAddresses).toMatchObject([
         { addressName: 'BRANCH OFFICE:-', address: 'Garhi Road, Village Basai\nGurgaon' },
         { addressName: 'U.P Bo', address: 'Vijay Roadways Compound' },
       ]);
       const [withoutLedger] = parser.mapLedgers(noBranches);
       expect(withoutLedger.additionalAddresses).toEqual([]);
+    });
+
+    // Real live shape — ARYACORP PRIVATE LIMITED ( GURGAON), MasterID
+    // unconfirmed but a real populated additional address: this project
+    // previously only captured addressName/address, silently dropping
+    // state/country/pincode/GSTIN entirely. See TallyLedger.
+    // additionalAddresses' doc comment for the live field-count evidence.
+    it('reads state/country/pincode/GSTIN/contact fields from LEDMULTIADDRESSLIST.LIST, not just addressName/address', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<LEDGER><NAME>ARYACORP PRIVATE LIMITED</NAME>' +
+        '<LEDMULTIADDRESSLIST.LIST>' +
+        '<ADDRESS.LIST><ADDRESS>B -108</ADDRESS><ADDRESS>SECTOR 62</ADDRESS></ADDRESS.LIST>' +
+        '<PINCODE>122102</PINCODE>' +
+        '<COUNTRYNAME>India</COUNTRYNAME>' +
+        '<STATE>Haryana</STATE>' +
+        '<CITY>Gurgaon</CITY>' +
+        '<ADDRESSNAME>ARYACORP PRIVATE LIMITED</ADDRESSNAME>' +
+        '<PARTYGSTIN>06AAACA1234B1Z5</PARTYGSTIN>' +
+        '<CONTACTPERSON>Mr. Sharma</CONTACTPERSON>' +
+        '<PHONENUMBER>9560713609</PHONENUMBER>' +
+        '<EMAIL>contact@aryacorp.com</EMAIL>' +
+        '<GSTREGISTRATIONTYPE>Regular</GSTREGISTRATIONTYPE>' +
+        '</LEDMULTIADDRESSLIST.LIST>' +
+        '</LEDGER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [ledger] = parser.mapLedgers(xml);
+      expect(ledger.additionalAddresses).toEqual([
+        {
+          addressName: 'ARYACORP PRIVATE LIMITED',
+          address: 'B -108\nSECTOR 62',
+          state: 'Haryana',
+          country: 'India',
+          pincode: '122102',
+          city: 'Gurgaon',
+          contactPerson: 'Mr. Sharma',
+          phone: '9560713609',
+          mobile: null,
+          fax: null,
+          email: 'contact@aryacorp.com',
+          panNumber: null,
+          tinNumber: null,
+          cstNumber: null,
+          gstin: '06AAACA1234B1Z5',
+          gstRegistrationType: 'Regular',
+        },
+      ]);
     });
   });
 
@@ -967,30 +1109,37 @@ describe('TallyResponseParser', () => {
       ]);
     });
 
-    it('mapVoucherTypes parses name/parent/alterId/masterId/numberingMethod/isDeemedPositive — VERIFIED live: 37 real types configured, including several company-custom ones', () => {
+    it('mapVoucherTypes parses name/parent/alterId/masterId/numberingMethod/isDeemedPositive/reservedName — VERIFIED live: 37 real types configured, including several company-custom ones', () => {
       const xml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
-        '<VOUCHERTYPE><NAME>Sales</NAME><PARENT>Sales</PARENT><ALTERID>100</ALTERID><MASTERID>42576</MASTERID>' +
+        '<VOUCHERTYPE NAME="Invoice" RESERVEDNAME="Sales"><NAME>Invoice</NAME><PARENT>Invoice</PARENT><ALTERID>100</ALTERID><MASTERID>42576</MASTERID>' +
         '<NUMBERINGMETHOD>Automatic</NUMBERINGMETHOD><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE></VOUCHERTYPE>' +
-        '<VOUCHERTYPE><NAME>Credit Note</NAME><PARENT>Credit Note</PARENT><ALTERID>101</ALTERID><MASTERID>55</MASTERID>' +
+        // A custom variant BASED ON "Invoice" — real live shape: its OWN
+        // RESERVEDNAME attribute is genuinely empty (only the self-
+        // referential root carries it) — see
+        // TallyVoucherType.reservedName's doc comment for the live evidence
+        // (the actual live bug this whole mechanism exists to fix).
+        '<VOUCHERTYPE NAME="TAX INVOICE" RESERVEDNAME=""><NAME>TAX INVOICE</NAME><PARENT>Invoice</PARENT><ALTERID>101</ALTERID><MASTERID>55</MASTERID>' +
         '<NUMBERINGMETHOD>None</NUMBERINGMETHOD><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE></VOUCHERTYPE>' +
         '</COLLECTION></DATA></BODY></ENVELOPE>';
       expect(parser.mapVoucherTypes(xml)).toEqual([
         {
-          name: 'Sales',
-          parent: 'Sales',
+          name: 'Invoice',
+          parent: 'Invoice',
           alterId: 100,
           masterId: 42576,
           numberingMethod: 'Automatic',
           isDeemedPositive: true,
+          reservedName: 'Sales',
         },
         {
-          name: 'Credit Note',
-          parent: 'Credit Note',
+          name: 'TAX INVOICE',
+          parent: 'Invoice',
           alterId: 101,
           masterId: 55,
           numberingMethod: 'None',
           isDeemedPositive: false,
+          reservedName: null,
         },
       ]);
     });
@@ -1296,6 +1445,10 @@ describe('TallyResponseParser', () => {
           accountLedgerName: null,
           gstOverrideClassification: null,
           gstIneligibleItc: null,
+          rateUnit: null,
+          godown: null,
+          batchName: null,
+          lineDescription: null,
         },
       ]);
     });
@@ -1428,8 +1581,23 @@ describe('TallyResponseParser', () => {
         '</VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>';
       const [voucher] = parser.mapVouchers(xml);
       expect(voucher.ledgerEntries[0].billAllocations).toEqual([
-        { name: 'Inv-101', amount: -1000 },
-        { name: 'Inv-102', amount: -800 },
+        { name: 'Inv-101', amount: -1000, billType: null, billCreditPeriodDays: null },
+        { name: 'Inv-102', amount: -800, billType: null, billCreditPeriodDays: null },
+      ]);
+    });
+
+    it('reads billType and billCreditPeriodDays independently per bill allocation entry, not just the first — VERIFIED live 2026-11-19 against a real Credit Note settling against a prior invoice ("Agst Ref", 30-day credit period)', () => {
+      const xml =
+        '<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA><TALLYMESSAGE><VOUCHER VCHTYPE="Credit Note">' +
+        '<ALLLEDGERENTRIES.LIST><LEDGERNAME>Cargo Flash Infotech Pvt Ltd</LEDGERNAME><AMOUNT>5065.30</AMOUNT>' +
+        '<BILLALLOCATIONS.LIST><NAME>AJP/24-25/2602</NAME><BILLTYPE>Agst Ref</BILLTYPE><BILLCREDITPERIOD>30 Days</BILLCREDITPERIOD><AMOUNT>5065.30</AMOUNT></BILLALLOCATIONS.LIST>' +
+        '<BILLALLOCATIONS.LIST><NAME>AJP/25-26/10</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>100.00</AMOUNT></BILLALLOCATIONS.LIST>' +
+        '</ALLLEDGERENTRIES.LIST>' +
+        '</VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.ledgerEntries[0].billAllocations).toEqual([
+        { name: 'AJP/24-25/2602', amount: 5065.3, billType: 'Agst Ref', billCreditPeriodDays: 30 },
+        { name: 'AJP/25-26/10', amount: 100, billType: 'New Ref', billCreditPeriodDays: null },
       ]);
     });
 
@@ -1476,6 +1644,308 @@ describe('TallyResponseParser', () => {
         '</DATA></BODY></ENVELOPE>';
       const [voucher] = parser.mapVouchers(xml);
       expect(voucher).toMatchObject({ voucherNumber: 'J-1', voucherType: 'Journal' });
+    });
+
+    // Reproduces the REAL live shape of Invoice AJP/26-27/6 (AlterID
+    // 686793, AJP IMPEX PRIVATE LIMITED (From 25 )) — see TallyVoucher's
+    // irn-through-dueDateOfPayment doc comments for the full live
+    // verification (a wildcard all-fields probe against this exact
+    // voucher), added 2026-11-16.
+    it('parses IRN/e-Invoice, Price Level, Buyer/Consignee/Dispatch details, and Due Date of Payment', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<VOUCHER>' +
+        '<VOUCHERNUMBER>AJP/26-27/6</VOUCHERNUMBER>' +
+        '<IRN>dc8e23d63ee87f150299deebe83a8f56beabf034b347b216ae634f0e523aae62</IRN>' +
+        '<IRNACKNO>132626416370892</IRNACKNO>' +
+        '<IRNACKDATE>20260401</IRNACKDATE>' +
+        '<IRNCANCELLED>No</IRNCANCELLED>' +
+        '<IRNCANCELDATE/>' +
+        '<IRNCANCELREASON/>' +
+        '<IRNCANCELCODE/>' +
+        '<PRICELEVEL/>' +
+        '<INVOICEORDERLIST.LIST>' +
+        '<BASICORDERDATE>20260324</BASICORDERDATE>' +
+        '<BASICPURCHASEORDERNO>NIMS/ENNG/3052</BASICPURCHASEORDERNO>' +
+        '</INVOICEORDERLIST.LIST>' +
+        '<BASICBUYERNAME>NIMS University Rajasthan (Jaipur )</BASICBUYERNAME>' +
+        '<BASICBUYERADDRESS.LIST TYPE="String">' +
+        '<BASICBUYERADDRESS>NIMS University Campus, Dr. B.S. Tomar City</BASICBUYERADDRESS>' +
+        '<BASICBUYERADDRESS>Jaipur, Rajasthan, INDIA-303121</BASICBUYERADDRESS>' +
+        '</BASICBUYERADDRESS.LIST>' +
+        '<CONSIGNEEMAILINGNAME>NIMS University Rajasthan</CONSIGNEEMAILINGNAME>' +
+        '<CONSIGNEEGSTIN>08AAAJN0906E1ZJ</CONSIGNEEGSTIN>' +
+        '<CONSIGNEESTATENAME>Rajasthan</CONSIGNEESTATENAME>' +
+        '<CONSIGNEEPINCODE>303121</CONSIGNEEPINCODE>' +
+        '<CONSIGNEECOUNTRYNAME>India</CONSIGNEECOUNTRYNAME>' +
+        '<DISPATCHFROMNAME>AJP IMPEX PRIVATE LIMITED</DISPATCHFROMNAME>' +
+        '<DISPATCHFROMADDRESS.LIST TYPE="String">' +
+        '<DISPATCHFROMADDRESS>Plot No.-50, Sector-34, EHTP</DISPATCHFROMADDRESS>' +
+        '<DISPATCHFROMADDRESS>Khandsa, Gurgaon, Haryana-122004</DISPATCHFROMADDRESS>' +
+        '</DISPATCHFROMADDRESS.LIST>' +
+        '<DISPATCHFROMSTATENAME>Haryana</DISPATCHFROMSTATENAME>' +
+        '<DISPATCHFROMPINCODE>122004</DISPATCHFROMPINCODE>' +
+        '<DISPATCHFROMPLACE>GURGAON</DISPATCHFROMPLACE>' +
+        '<TRANSPORTERNAME/>' +
+        '<BASICFINALDESTINATION/>' +
+        '<BASICDUEDATEOFPYMT>30 Days</BASICDUEDATEOFPYMT>' +
+        '<ALLINVENTORYENTRIES.LIST>' +
+        '<STOCKITEMNAME>Garbage Bag Black Small</STOCKITEMNAME>' +
+        '<RATE>65.00/kgs</RATE>' +
+        '<ACTUALQTY> 250.00 kgs</ACTUALQTY>' +
+        '<AMOUNT>16250.00</AMOUNT>' +
+        '</ALLINVENTORYENTRIES.LIST>' +
+        '</VOUCHER>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+
+      expect(voucher).toMatchObject({
+        irn: 'dc8e23d63ee87f150299deebe83a8f56beabf034b347b216ae634f0e523aae62',
+        irnAckNumber: '132626416370892',
+        irnAckDate: '20260401',
+        isIrnCancelled: false,
+        irnCancelDate: null,
+        irnCancelReason: null,
+        irnCancelCode: null,
+        priceLevel: null,
+        buyerOrderNumber: 'NIMS/ENNG/3052',
+        buyerOrderDate: '20260324',
+        buyerName: 'NIMS University Rajasthan (Jaipur )',
+        buyerAddress: 'NIMS University Campus, Dr. B.S. Tomar City\nJaipur, Rajasthan, INDIA-303121',
+        consigneeName: 'NIMS University Rajasthan',
+        consigneeGstin: '08AAAJN0906E1ZJ',
+        consigneeState: 'Rajasthan',
+        consigneePincode: '303121',
+        consigneeCountry: 'India',
+        dispatchFromName: 'AJP IMPEX PRIVATE LIMITED',
+        dispatchFromAddress: 'Plot No.-50, Sector-34, EHTP\nKhandsa, Gurgaon, Haryana-122004',
+        dispatchFromState: 'Haryana',
+        dispatchFromPincode: '122004',
+        dispatchFromPlace: 'GURGAON',
+        transporterName: null,
+        finalDestination: null,
+        dueDateOfPayment: '30 Days',
+      });
+      expect(voucher.inventoryEntries[0]).toMatchObject({
+        stockItemName: 'Garbage Bag Black Small',
+        rate: 65,
+        rateUnit: 'kgs',
+        quantity: 250,
+      });
+    });
+
+    it('readRateUnit: null when RATE has no "/" at all, not just when RATE is absent', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER>' +
+        '<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Flat Fee Item</STOCKITEMNAME><RATE>500.00</RATE></ALLINVENTORYENTRIES.LIST>' +
+        '</VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.inventoryEntries[0].rateUnit).toBeNull();
+      expect(voucher.inventoryEntries[0].rate).toBe(500);
+    });
+
+    // Real live shape (full day's wildcard dump, 2026-04-01, AJP IMPEX) —
+    // GODOWNNAME lives nested inside BATCHALLOCATIONS.LIST, not as a flat
+    // field on the inventory entry itself; a bare AllInventoryEntries.List
+    // FETCH does not surface it, same quirk as InvoiceOrderList/
+    // InvoiceDelNotes. See TallyInventoryEntry.godown's doc comment.
+    it('parses the per-line Godown from the nested BatchAllocations.List, and the voucher-level Reference', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER>' +
+        '<VOUCHERNUMBER>AJP/26-27/4</VOUCHERNUMBER>' +
+        '<REFERENCE>3719</REFERENCE>' +
+        '<ALLINVENTORYENTRIES.LIST>' +
+        '<STOCKITEMNAME>Widget A</STOCKITEMNAME>' +
+        '<BATCHALLOCATIONS.LIST>' +
+        '<GODOWNNAME>Main Location</GODOWNNAME>' +
+        '<BATCHNAME>Primary Batch</BATCHNAME>' +
+        '</BATCHALLOCATIONS.LIST>' +
+        '</ALLINVENTORYENTRIES.LIST>' +
+        '</VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.reference).toBe('3719');
+      expect(voucher.inventoryEntries[0].godown).toBe('Main Location');
+      // See TallyInventoryEntry.batchName's doc comment — added 2026-11-21,
+      // same BatchAllocations.List entry this test already fixtures.
+      expect(voucher.inventoryEntries[0].batchName).toBe('Primary Batch');
+    });
+
+    it('leaves godown/batchName null when the inventory entry has no BatchAllocations.List at all', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER>' +
+        '<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Widget A</STOCKITEMNAME></ALLINVENTORYENTRIES.LIST>' +
+        '</VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.inventoryEntries[0].godown).toBeNull();
+      expect(voucher.inventoryEntries[0].batchName).toBeNull();
+    });
+
+    // REAL BUG, found live 2026-11-21 against the real Credit Note (#1,
+    // AJP IMPEX PRIVATE LIMITED (From 25 ), dated 1-Apr-2026) that this
+    // file's other real-shape fixtures are already modeled on: 2 of its 5
+    // real inventory lines use Tally's "Pcs." unit (which itself ends with
+    // a period) and came back with quantity/rate silently null — see
+    // parseTallyAmount's own doc comment/xml.utils.spec.ts for the root
+    // cause. The other 3 lines (unit "can", no trailing period) already
+    // parsed correctly, which is exactly why this went unnoticed for so
+    // long — most sampled quantities/rates only hit one of the two
+    // necessary conditions (a decimal point of its own AND a dot-terminated
+    // unit), not both.
+    it('parses quantity/rate correctly end-to-end through mapVoucher for a dot-terminated unit ("Pcs.") with its own decimal point', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER VCHTYPE="Credit Note">' +
+        '<VOUCHERNUMBER>1</VOUCHERNUMBER>' +
+        '<ALLINVENTORYENTRIES.LIST>' +
+        '<STOCKITEMNAME>Toilet Roll , Code - ELLA Brand</STOCKITEMNAME>' +
+        '<RATE>18.00/Pcs.</RATE>' +
+        '<ACTUALQTY> 100.00 Pcs.</ACTUALQTY>' +
+        '<AMOUNT>-1800.00</AMOUNT>' +
+        '</ALLINVENTORYENTRIES.LIST>' +
+        '</VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.inventoryEntries[0]).toMatchObject({
+        quantity: 100,
+        rate: 18,
+        rateUnit: 'Pcs.',
+        amount: -1800,
+      });
+    });
+
+    // Real live shape (full day's wildcard dump, 2026-04-01, AJP IMPEX) —
+    // a genuine per-sale override ("24*26") distinct from the stock item
+    // master's own Description. See TallyInventoryEntry.lineDescription's
+    // doc comment.
+    it('parses the per-line item description override from BasicUserDescription.List, and the voucher-level Dispatch Doc No.', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER>' +
+        '<BASICSHIPDOCUMENTNO>LR-99231</BASICSHIPDOCUMENTNO>' +
+        '<ALLINVENTORYENTRIES.LIST>' +
+        '<STOCKITEMNAME>Garbage Bag Black Small</STOCKITEMNAME>' +
+        '<BASICUSERDESCRIPTION.LIST TYPE="String">' +
+        '<BASICUSERDESCRIPTION>24*26</BASICUSERDESCRIPTION>' +
+        '</BASICUSERDESCRIPTION.LIST>' +
+        '</ALLINVENTORYENTRIES.LIST>' +
+        '</VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.dispatchDocNumber).toBe('LR-99231');
+      expect(voucher.inventoryEntries[0].lineDescription).toBe('24*26');
+    });
+
+    // Real live values, VERIFIED 2026-11-19 against two real vouchers
+    // (AJP IMPEX PRIVATE LIMITED (From 25 )) — a Purchase voucher
+    // (AJP/26-27/347) and a Credit Note (#1) — see EnvelopeBuilder.
+    // buildVouchersRequest's doc comment for the full field-by-field
+    // evidence behind this batch of additions.
+    it('parses effectiveDate, referenceDate, party mailing details, and the e-way-bill/GST-export flags', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER>' +
+        '<EFFECTIVEDATE>20260501</EFFECTIVEDATE>' +
+        '<REFERENCEDATE>20260501</REFERENCEDATE>' +
+        '<PARTYMAILINGNAME>RAYJON ENTERPRISES</PARTYMAILINGNAME>' +
+        '<PARTYPINCODE>122004</PARTYPINCODE>' +
+        '<STATENAME>Haryana</STATENAME>' +
+        '<ISEWAYBILLAPPLICABLE>No</ISEWAYBILLAPPLICABLE>' +
+        '<ISEWAYBILLEXCLUDED>No</ISEWAYBILLEXCLUDED>' +
+        '<GSTNOTEXPORTED>No</GSTNOTEXPORTED>' +
+        '</VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.effectiveDate).toBe('20260501');
+      expect(voucher.referenceDate).toBe('20260501');
+      expect(voucher.partyMailingName).toBe('RAYJON ENTERPRISES');
+      expect(voucher.partyPincode).toBe('122004');
+      expect(voucher.partyState).toBe('Haryana');
+      expect(voucher.eWayBillApplicable).toBe(false);
+      expect(voucher.eWayBillExcluded).toBe(false);
+      expect(voucher.gstNotExported).toBe(false);
+    });
+
+    it('parses the Import Details / Carrier / Bill of Lading cluster when present, and leaves them null when absent — confirmed real tags, empty on both live samples', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER>' +
+        '<BILLOFENTRYNO>BOE-5521</BILLOFENTRYNO>' +
+        '<BILLOFENTRYDATE>20260501</BILLOFENTRYDATE>' +
+        '<PORTCODE>INNSA1</PORTCODE>' +
+        '<BASICPLACEOFRECEIPT>Nhava Sheva</BASICPLACEOFRECEIPT>' +
+        '<BASICPORTOFLOADING>Nhava Sheva</BASICPORTOFLOADING>' +
+        '<BASICPORTOFDISCHARGE>Jebel Ali</BASICPORTOFDISCHARGE>' +
+        '<BASICSHIPVESSELNO>MV EVER GIVEN</BASICSHIPVESSELNO>' +
+        '<BASICDESTINATIONCOUNTRY>UAE</BASICDESTINATIONCOUNTRY>' +
+        '<CARRIERNAME>Blue Dart</CARRIERNAME>' +
+        '<LORRYRECPTNO>LR-1234</LORRYRECPTNO>' +
+        '<BILLOFLADINGNO>BL-5678</BILLOFLADINGNO>' +
+        '<BILLOFLADINGDATE>20260502</BILLOFLADINGDATE>' +
+        '</VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.billOfEntryNumber).toBe('BOE-5521');
+      expect(voucher.billOfEntryDate).toBe('20260501');
+      expect(voucher.portCode).toBe('INNSA1');
+      expect(voucher.placeOfReceiptByShipper).toBe('Nhava Sheva');
+      expect(voucher.portOfLoading).toBe('Nhava Sheva');
+      expect(voucher.portOfDischarge).toBe('Jebel Ali');
+      expect(voucher.vesselFlightNumber).toBe('MV EVER GIVEN');
+      expect(voucher.countryOfDestination).toBe('UAE');
+      expect(voucher.carrierNameAgent).toBe('Blue Dart');
+      expect(voucher.lorryReceiptNumber).toBe('LR-1234');
+      expect(voucher.billOfLadingNumber).toBe('BL-5678');
+      expect(voucher.billOfLadingDate).toBe('20260502');
+
+      const [emptyVoucher] = parser.mapVouchers(
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER></VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>',
+      );
+      expect(emptyVoucher.billOfEntryNumber).toBeNull();
+      expect(emptyVoucher.carrierNameAgent).toBeNull();
+      expect(emptyVoucher.lorryReceiptNumber).toBeNull();
+    });
+
+    it('parses a per-ledger-entry Narration, distinct from the voucher\'s own top-level narration — "Additional Descriptions for Ledgers" (confirmed real via a wildcard probe after the initial BasicUserDescription attempt came back absent, an Inventory-Entry-only field)', () => {
+      const xml =
+        '<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA><TALLYMESSAGE><VOUCHER VCHTYPE="Payment">' +
+        '<NARRATION>Voucher-level narration</NARRATION>' +
+        '<ALLLEDGERENTRIES.LIST><LEDGERNAME>Electricity Expenses</LEDGERNAME><AMOUNT>-3328.00</AMOUNT>' +
+        '<NARRATION>Line-level narration for this ledger entry</NARRATION></ALLLEDGERENTRIES.LIST>' +
+        '</VOUCHER></TALLYMESSAGE></REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.narration).toBe('Voucher-level narration');
+      expect(voucher.ledgerEntries[0].narration).toBe('Line-level narration for this ledger entry');
+    });
+
+    it('parses otherReference (BASICORDERREF) as a real, free-text field genuinely distinct from reference — resolved after a server-side-filtered recon found a real voucher with reference blank but otherReference populated as a sentence, not an order number', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER>' +
+        '<REFERENCE></REFERENCE>' +
+        '<BASICORDERREF>Invoice for the Month of March 26</BASICORDERREF>' +
+        '<PARTYORDERNO>PO-998</PARTYORDERNO>' +
+        '<PARTYORDERDATE>20260401</PARTYORDERDATE>' +
+        '</VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.reference).toBeNull();
+      expect(voucher.otherReference).toBe('Invoice for the Month of March 26');
+      expect(voucher.partyOrderNumber).toBe('PO-998');
+      expect(voucher.partyOrderDate).toBe('20260401');
+    });
+
+    it('parses Cost Centre/Class, the party\'s own mailing address, and Consignee City — corrected an initial oversight that left these real tags unwired', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER>' +
+        '<COSTCENTRENAME>Electricity Expenses</COSTCENTRENAME>' +
+        '<ADDRESS.LIST TYPE="String"><ADDRESS>Plot 50, Sec 34</ADDRESS><ADDRESS>Gurgaon Haryana</ADDRESS></ADDRESS.LIST>' +
+        '<CONSIGNEECITY>Gurgaon</CONSIGNEECITY>' +
+        '</VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.costCentreName).toBe('Electricity Expenses');
+      expect(voucher.partyAddress).toBe('Plot 50, Sec 34\nGurgaon Haryana');
+      expect(voucher.consigneeCity).toBe('Gurgaon');
+    });
+
+    it('parses SHIPPINGBILLNO/SHIPPINGBILLDATE — added 2026-11-24 for a user-supplied Debit Note field checklist, VERIFIED real (present, not absent) on live Debit Notes though empty on every domestic (non-export) one sampled', () => {
+      const xml =
+        '<ENVELOPE><BODY><DATA><COLLECTION><VOUCHER>' +
+        '<SHIPPINGBILLNO>SB-12345</SHIPPINGBILLNO>' +
+        '<SHIPPINGBILLDATE>20260511</SHIPPINGBILLDATE>' +
+        '</VOUCHER></COLLECTION></DATA></BODY></ENVELOPE>';
+      const [voucher] = parser.mapVouchers(xml);
+      expect(voucher.shippingBillNumber).toBe('SB-12345');
+      expect(voucher.shippingBillDate).toBe('20260511');
     });
 
     // EnvelopeBuilder.buildVouchersRequest's real shape — Collection-style

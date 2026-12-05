@@ -3,7 +3,7 @@ import { JsonView } from './JsonView';
 
 const PAGE_SIZE = 25;
 
-type Row = Record<string, unknown>;
+export type Row = Record<string, unknown>;
 
 function isTabular(value: unknown): value is Row[] {
   return (
@@ -16,7 +16,7 @@ function isTabular(value: unknown): value is Row[] {
 /** Union of keys across every row, in first-seen order — safer than just
  *  row[0]'s keys for a field that's occasionally absent, without needing to
  *  know each extraction type's shape ahead of time. */
-function deriveColumns(rows: Row[]): string[] {
+export function deriveColumns(rows: Row[]): string[] {
   const seen = new Set<string>();
   for (const row of rows) {
     for (const key of Object.keys(row)) seen.add(key);
@@ -24,10 +24,14 @@ function deriveColumns(rows: Row[]): string[] {
   return [...seen];
 }
 
-function formatCell(value: unknown): ReactNode {
+export function formatCell(value: unknown): ReactNode {
   if (value === null || value === undefined || value === '') return <span className="muted">—</span>;
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   if (typeof value === 'number') return value.toLocaleString();
+  // A computed Due Date (VoucherResultView) would otherwise fall into the
+  // generic object branch below and render as a collapsed JSON blob
+  // instead of a readable date — added 2026-11-19.
+  if (value instanceof Date) return value.toLocaleDateString();
   if (Array.isArray(value)) {
     if (value.length === 0) return <span className="muted">—</span>;
     return (
@@ -59,7 +63,13 @@ function rowMatches(row: Row, query: string): boolean {
   });
 }
 
-function DataTable({ rows }: { rows: Row[] }) {
+/** Exported (2026-11-19) so VoucherResultView.tsx can reuse this same
+ *  searchable/paginated rendering for its own three flattened row-sets
+ *  (Voucher Header/Ledger Entries/Inventory Entries) instead of duplicating
+ *  it — see that file's doc comment for why a voucher-specific view exists
+ *  at all (this generic component collapses nested arrays into opaque JSON,
+ *  exactly the "bills not in multiple lines" complaint it was built for). */
+export function DataTable({ rows }: { rows: Row[] }) {
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(0);
 

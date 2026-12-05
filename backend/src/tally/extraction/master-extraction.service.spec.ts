@@ -238,6 +238,53 @@ describe('MasterExtractionService', () => {
       });
     });
 
+    // Real live bug — Stock Item "Steel Dustbin" (MasterID 6413): own HSN
+    // blank, not one of the report's own ~1330/5492 covered masters, yet
+    // Tally's UI resolves HSN "3923"/Source "Plastic" from its parent Stock
+    // Group. Before this fix, effectiveHsnCode/effectiveGstRate/
+    // effectiveGstTaxability NEVER walked the item's own parent Stock Group
+    // chain at all — only the item's own field and the report keyed by the
+    // ITEM's own name — so this came back null. See
+    // TallyStockItem.effectiveHsnSourceName's doc comment.
+    it('walks UP the item\'s own parent Stock Group chain for effectiveGst*/effectiveHsnCode when neither the item\'s own value nor the report (by the item\'s own name) resolves anything', async () => {
+      const stockItemsXml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<STOCKITEM><NAME>Steel Dustbin</NAME><PARENT>Plastic</PARENT><ALTERID>1</ALTERID></STOCKITEM>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      // Report has no entry for "Steel Dustbin" at all (empty envelope —
+      // mapGstRateSetupReport should produce an empty map).
+      const gstRateSetupXml = '<ENVELOPE></ENVELOPE>';
+      const stockGroupsXml =
+        '<ENVELOPE><BODY><DATA><COLLECTION>' +
+        '<STOCKGROUP><NAME>Plastic</NAME><PARENT></PARENT><ALTERID>5</ALTERID>' +
+        '<HSNDETAILS.LIST><HSNCODE>3923</HSNCODE></HSNDETAILS.LIST>' +
+        '<GSTDETAILS.LIST><TAXABILITY>Taxable</TAXABILITY>' +
+        '<STATEWISEDETAILS.LIST><STATENAME>Any</STATENAME>' +
+        '<RATEDETAILS.LIST><GSTRATEDUTYHEAD>IGST</GSTRATEDUTYHEAD><GSTRATE>18</GSTRATE></RATEDETAILS.LIST>' +
+        '</STATEWISEDETAILS.LIST></GSTDETAILS.LIST>' +
+        '</STOCKGROUP>' +
+        '</COLLECTION></DATA></BODY></ENVELOPE>';
+      const connectorPost = jest
+        .fn()
+        .mockResolvedValueOnce(stockItemsXml) // names+AlterID pass
+        .mockResolvedValueOnce(stockItemsXml) // real fetch
+        .mockResolvedValueOnce(gstRateSetupXml) // GST Rate Setup report
+        .mockResolvedValueOnce(stockGroupsXml); // lightweight Stock Groups fetch
+      const { service } = makeService({ connectorPost });
+
+      const result = await service.getStockItems('ABC Ltd');
+
+      const steelDustbin = result.find((s) => s.name === 'Steel Dustbin');
+      expect(steelDustbin?.hsnCode).toBeNull();
+      expect(steelDustbin).toMatchObject({
+        effectiveHsnCode: '3923',
+        effectiveGstTaxability: 'Taxable',
+        effectiveGstRate: 18,
+        effectiveHsnSourceName: 'Plastic',
+        effectiveGstSourceName: 'Plastic',
+      });
+    });
+
     it('degrades to no resolved backfill (not a thrown error) when the "GST Rate Setup" report fetch fails', async () => {
       const stockItemsXml =
         '<ENVELOPE><BODY><DATA><COLLECTION>' +
@@ -435,6 +482,8 @@ describe('MasterExtractionService', () => {
           effectiveGstTaxability: null,
           effectiveGstRate: null,
           effectiveHsnCode: null,
+          effectiveHsnSourceName: null,
+          effectiveGstSourceName: null,
           effectiveGstRateDetails: [],
           effectiveCgstRate: null,
           effectiveSgstRate: null,
@@ -551,15 +600,29 @@ describe('MasterExtractionService', () => {
 
       const buffingPad = result.find((g) => g.name === 'Buffing Pad(SG)');
       expect(buffingPad?.gstTaxability).toBeNull();
-      expect(buffingPad).toMatchObject({ effectiveGstTaxability: 'Taxable', effectiveGstRate: 18 });
+      expect(buffingPad).toMatchObject({
+        effectiveGstTaxability: 'Taxable',
+        effectiveGstRate: 18,
+        // Resolved via ancestor "3M" — Tally's own "Source of details" row.
+        effectiveGstSourceName: '3M',
+      });
 
       const saintGobin = result.find((g) => g.name === 'Saint Gobin');
       expect(saintGobin?.gstTaxability).toBeNull();
-      expect(saintGobin).toMatchObject({ effectiveGstTaxability: 'Taxable', effectiveGstRate: 18 });
+      expect(saintGobin).toMatchObject({
+        effectiveGstTaxability: 'Taxable',
+        effectiveGstRate: 18,
+        effectiveGstSourceName: '3M',
+      });
 
       const threeM = result.find((g) => g.name === '3M');
       expect(threeM?.gstTaxability).toBeNull();
-      expect(threeM).toMatchObject({ effectiveGstTaxability: 'Taxable', effectiveGstRate: 18 });
+      expect(threeM).toMatchObject({
+        effectiveGstTaxability: 'Taxable',
+        effectiveGstRate: 18,
+        // Resolved via ITS OWN report entry, not an ancestor — null, not '3M'.
+        effectiveGstSourceName: null,
+      });
 
       // effectiveGstRateDetails: the "GST Rate Setup" report only ever
       // exposes a single combined rate (GSTRATEIGSTRATE), never a real
@@ -694,7 +757,7 @@ describe('MasterExtractionService', () => {
       const result = await service.getVoucherTypes('ABC Ltd');
 
       expect(result).toEqual([
-        { name: 'Sales', parent: 'Sales', alterId: 100, masterId: null, numberingMethod: null, isDeemedPositive: null },
+        { name: 'Sales', parent: 'Sales', alterId: 100, masterId: null, numberingMethod: null, isDeemedPositive: null, reservedName: null },
       ]);
     });
 

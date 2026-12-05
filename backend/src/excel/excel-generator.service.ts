@@ -129,7 +129,7 @@ export class ExcelGeneratorService {
       worksheet.getRow(1).font = { bold: true };
       worksheet.views = [{ state: 'frozen', ySplit: 1 }];
       for (const row of sheet.rows) {
-        worksheet.addRow(sheet.headers.map((header) => (row[header] ?? null) as ExcelJS.CellValue));
+        worksheet.addRow(sheet.headers.map((header) => this.formatDebugCellValue(row[header])));
       }
       worksheet.columns.forEach((column) => {
         column.width = 18;
@@ -137,6 +137,44 @@ export class ExcelGeneratorService {
     }
     const buffer = await workbook.xlsx.writeBuffer();
     return Buffer.from(buffer);
+  }
+
+  /**
+   * A raw Tally Direct job's result can carry a nested array/object field
+   * (e.g. TallyLedger.additionalAddresses, gstRateDetails, billAllocations)
+   * — ExcelJS silently JSON.stringifies any array/plain-object cell value
+   * it's handed (confirmed live: `[{"addressName":"Delhi Ncr","address":
+   * "Phase-III, 224,Okhla\n..."}]` landing in one cell, completely
+   * unreadable), rather than erroring or asking. Flattens it into the same
+   * "readable one-line text, not a JSON blob" convention this project
+   * already uses for the Zoho-shaped mappers' additionalAddresses/
+   * gstRateDetails columns (see ledger-contact.shared.ts's
+   * splitAdditionalAddresses) — generically, since this debug sheet has no
+   * per-field semantic knowledge to format against: an array of plain
+   * objects becomes one "key: value, key: value" line per entry, joined
+   * with "; "; an array of primitives joins with ", "; a lone plain object
+   * becomes one "key: value, ..." line. Scalars/dates/null pass through
+   * untouched.
+   */
+  private formatDebugCellValue(value: unknown): ExcelJS.CellValue {
+    if (value === null || value === undefined) return null;
+    if (value instanceof Date) return value;
+    if (Array.isArray(value)) {
+      if (value.length === 0) return '';
+      if (value.every((v) => v === null || typeof v !== 'object')) {
+        return value.map((v) => String(v ?? '')).join(', ');
+      }
+      return value.map((v) => this.formatPlainObject(v)).join('; ');
+    }
+    if (typeof value === 'object') return this.formatPlainObject(value);
+    return value as ExcelJS.CellValue;
+  }
+
+  private formatPlainObject(value: unknown): string {
+    if (value === null || typeof value !== 'object') return String(value ?? '');
+    return Object.entries(value as Record<string, unknown>)
+      .map(([key, v]) => `${key}: ${v ?? ''}`)
+      .join(', ');
   }
 
   private async loadSheet(templatePath: string, sheetName: string): Promise<ExcelJS.Worksheet> {

@@ -201,7 +201,13 @@ export class CreditNoteMapper {
 
       return voucher.inventoryEntries.map((line) => {
         const item = this.itemIndex.get(line.stockItemName);
-        const tax = deriveIntraStateTax(item?.gstRate ?? null);
+        // Prefer the resolved/cascaded effectiveHsnCode/effectiveGstRate
+        // over the item's own, possibly-null raw field — fixed 2026-11-21,
+        // see StockItemMapper's doc comment for the live-verified "Steel
+        // Dustbin"/"Plastic" example this closes.
+        const effectiveHsnCode = item?.effectiveHsnCode ?? item?.hsnCode ?? null;
+        const effectiveGstRate = item?.effectiveGstRate ?? item?.gstRate ?? null;
+        const tax = deriveIntraStateTax(effectiveGstRate);
 
         return {
           ...common,
@@ -211,7 +217,7 @@ export class CreditNoteMapper {
           SKU: item?.alias ?? '',
           'Item Desc': item?.description ?? '',
           'Item Type': item?.itemType ?? 'goods',
-          'HSN/SAC': item?.hsnCode ?? '',
+          'HSN/SAC': effectiveHsnCode ?? '',
           Quantity: line.quantity ?? '',
           'Usage unit': item?.baseUnit ?? '',
           'Item Price': line.rate ?? '',

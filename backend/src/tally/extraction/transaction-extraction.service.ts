@@ -191,9 +191,15 @@ export class TransactionExtractionService extends TallyExtractionServiceBase {
   ): Promise<TallyVoucher[]> {
     const totalDays = daysBetween(dto.from, dto.to);
     if (totalDays <= this.tally.voucherChunkDays) {
-      const xml = this.builder.buildVouchersRequest(company, dto.from, dto.to, dto.voucherType);
-      const raw = await this.connector.post(xml, { signal });
-      const parsed = await this.parserWorker.mapVouchers(raw);
+      const parsed = await this.fetchVouchersSafely(
+        (widen) =>
+          widen
+            ? this.builder.buildVouchersRequest(company, dto.from, dto.to, dto.voucherType, true)
+            : this.builder.buildVouchersRequest(company, dto.from, dto.to, dto.voucherType),
+        dto.from,
+        dto.to,
+        signal,
+      );
       return this.filterByVoucherType(parsed, dto.voucherType);
     }
 
@@ -234,9 +240,16 @@ export class TransactionExtractionService extends TallyExtractionServiceBase {
   ): Promise<number | null> {
     const startedAt = Date.now();
     try {
-      const xml = this.builder.buildVoucherCountProbeRequest(company, dto.from, dto.to);
-      const raw = await this.connector.post(xml, { retries: 0, signal });
-      const parsed = await this.parserWorker.mapVouchers(raw);
+      const parsed = await this.fetchVouchersSafely(
+        (widen) =>
+          widen
+            ? this.builder.buildVoucherCountProbeRequest(company, dto.from, dto.to, true)
+            : this.builder.buildVoucherCountProbeRequest(company, dto.from, dto.to),
+        dto.from,
+        dto.to,
+        signal,
+        { retries: 0 },
+      );
       const count = this.filterByVoucherType(parsed, dto.voucherType).length;
       this.logger.log(
         `VOUCHERS ${dto.from}-${dto.to}: count probe answered in ${Date.now() - startedAt}ms ` +
@@ -282,12 +295,16 @@ export class TransactionExtractionService extends TallyExtractionServiceBase {
 
     if (neededChunks <= 1) {
       const startedAt = Date.now();
-      const xml = this.builder.buildVouchersRequest(company, dto.from, dto.to, dto.voucherType);
-      const raw = await this.connector.post(xml, { signal });
-      const result = this.filterByVoucherType(
-        this.dedupeVouchers(await this.parserWorker.mapVouchers(raw)),
-        dto.voucherType,
+      const parsed = await this.fetchVouchersSafely(
+        (widen) =>
+          widen
+            ? this.builder.buildVouchersRequest(company, dto.from, dto.to, dto.voucherType, true)
+            : this.builder.buildVouchersRequest(company, dto.from, dto.to, dto.voucherType),
+        dto.from,
+        dto.to,
+        signal,
       );
+      const result = this.filterByVoucherType(this.dedupeVouchers(parsed), dto.voucherType);
       const progressMsg =
         `VOUCHERS ${dto.from}-${dto.to}: measured ${totalCount} record(s) — fetched in one ` +
         `request in ${Date.now() - startedAt}ms, chunking skipped entirely.`;
@@ -367,9 +384,16 @@ export class TransactionExtractionService extends TallyExtractionServiceBase {
       if (index < startIndex) continue;
       if (signal?.aborted) throw new Error('Extraction cancelled.');
       const startedAt = Date.now();
-      const xml = this.builder.buildVouchersRequest(company, chunk.from, chunk.to, dto.voucherType);
-      const raw = await this.connector.post(xml, { retries: this.tally.voucherChunkRetries, signal });
-      const parsed = await this.parserWorker.mapVouchers(raw);
+      const parsed = await this.fetchVouchersSafely(
+        (widen) =>
+          widen
+            ? this.builder.buildVouchersRequest(company, chunk.from, chunk.to, dto.voucherType, true)
+            : this.builder.buildVouchersRequest(company, chunk.from, chunk.to, dto.voucherType),
+        chunk.from,
+        chunk.to,
+        signal,
+        { retries: this.tally.voucherChunkRetries },
+      );
       results.push(...parsed);
       const progressMsg =
         `chunk ${index + 1}/${chunks.length} (${chunk.from}-${chunk.to}): ` +
@@ -398,7 +422,10 @@ export class TransactionExtractionService extends TallyExtractionServiceBase {
       }
     }
     await this.deleteCache(checkpointKey);
-    return this.filterByVoucherType(this.dedupeVouchers(results), dto.voucherType);
+    return this.filterByVoucherType(
+      this.clipToDateRange(this.dedupeVouchers(results), dto.from, dto.to),
+      dto.voucherType,
+    );
   }
 
   /** Redis key identifying one (company, from, to, voucherType) VOUCHERS
@@ -422,6 +449,81 @@ export class TransactionExtractionService extends TallyExtractionServiceBase {
     if (!voucherType) return vouchers;
     const target = voucherType.trim().toLowerCase();
     return vouchers.filter((v) => v.voucherType?.trim().toLowerCase() === target);
+  }
+
+  /**
+   * The real date-range filter — see EnvelopeBuilder.dateRangeFormula's doc
+   * comment for why the request-side `$Date >=/<=` FILTER can no longer be
+   * fully trusted on its own: a `from` that isn't the 1st of its month can
+   * come back OVER-inclusive (extra vouchers from the preceding month
+   * leak in), independent of the empty-result failure fetchVouchersSafely
+   * guards against below. Plain string comparison is safe and exact here:
+   * `TallyVoucher.date` and `from`/`to` are both zero-padded YYYYMMDD, which
+   * sorts identically to a real date in lexical order. A voucher with no
+   * date at all (`null`) is dropped rather than guessed into range — same
+   * "don't fabricate a match" standard as `filterByVoucherType` above.
+   */
+  private clipToDateRange(vouchers: TallyVoucher[], from: string, to: string): TallyVoucher[] {
+    return vouchers.filter((v) => v.date !== null && v.date >= from && v.date <= to);
+  }
+
+  /**
+   * Every voucher fetch in this class goes through here instead of calling
+   * `this.connector.post`/`buildVouchersRequest` directly — see
+   * EnvelopeBuilder.dateRangeFormula's doc comment for the live-verified bug
+   * this exists to route around: a real TallyPrime build (AJP IMPEX PRIVATE
+   * LIMITED (From 25 )) silently returns ZERO vouchers for a `$Date <=`
+   * upper bound that isn't the last calendar day of its month, even when
+   * real matching data exists (reproduced across a dozen+ real combinations,
+   * fully deterministic, not flaky).
+   *
+   * Strategy: try the caller's EXACT requested [from, to] first (cheap,
+   * unchanged request shape — correct and fast for the dominant case: a
+   * range that's already month-aligned, or simply isn't affected by this
+   * bug). Only if that comes back with literally ZERO vouchers does this
+   * retry ONCE more with the request widened out to the full enclosing
+   * calendar month(s) (`buildRequest(true)` — see EnvelopeBuilder.
+   * snapToMonthBounds), which can only return a SUPERSET of the truth, then
+   * clips the result back down to the exact requested window before
+   * returning.
+   *
+   * This is deliberately NOT unconditional — an earlier version of this fix
+   * always widened every request, and was reverted the same day after live
+   * testing showed a single-day ad-hoc Direct Tally query ballooning into
+   * fetching an entire month of EVERY voucher type (86.5MB, 48s on the
+   * wire, 5+ minutes to parse) to answer what should be a sub-second
+   * lookup. Retrying only on a genuinely empty first result keeps that cost
+   * reserved for the rare case that actually needs it — paid at most once
+   * per call, and never at all for a request that already found data.
+   *
+   * `buildRequest` takes the XML-builder call to make (so this one retry
+   * loop works for buildVouchersRequest and the leaner
+   * buildVoucherCountProbeRequest alike) — called with `widen: undefined` on
+   * the first attempt (so the caller can omit `EnvelopeBuilder.build*
+   * Request`'s trailing `widenDateRangeToFullMonths` argument entirely,
+   * producing the EXACT same call as before this fix existed) and `widen:
+   * true` only on the retry.
+   */
+  private async fetchVouchersSafely(
+    buildRequest: (widen?: true) => string,
+    from: string,
+    to: string,
+    signal: AbortSignal | undefined,
+    options: { retries?: number } = {},
+  ): Promise<TallyVoucher[]> {
+    const postOptions = { signal, ...(options.retries !== undefined ? { retries: options.retries } : {}) };
+
+    const raw = await this.connector.post(buildRequest(), postOptions);
+    const first = this.clipToDateRange(await this.parserWorker.mapVouchers(raw), from, to);
+    if (first.length > 0) return first;
+
+    this.logger.log(
+      `VOUCHERS ${from}-${to}: empty result — retrying widened to the full enclosing calendar ` +
+        "month(s) in case this hit Tally's own partial-month $Date FILTER bug " +
+        '(see EnvelopeBuilder.dateRangeFormula\'s doc comment).',
+    );
+    const widenedRaw = await this.connector.post(buildRequest(true), postOptions);
+    return this.clipToDateRange(await this.parserWorker.mapVouchers(widenedRaw), from, to);
   }
 
   /**

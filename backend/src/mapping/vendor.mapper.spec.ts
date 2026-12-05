@@ -182,7 +182,7 @@ describe('VendorMapper', () => {
     expect(zero['TDS Percentage']).toBe('');
   });
 
-  it('maps MSME fields and flattens Additional Addresses into one readable cell (real values: MasterID 39271 / 27072)', () => {
+  it('maps MSME fields and splits Additional Addresses into separate Address/City/State/Country/Pincode columns (real values: MasterID 39271 / 27072)', () => {
     const [row] = mapper.toVendorRows([
       {
         ...baseLedger,
@@ -198,14 +198,16 @@ describe('VendorMapper', () => {
     expect(row['MSME Enterprise Type']).toBe('Micro');
     expect(row['UDYAM Registration Number']).toBe('UDYAM-HR-05-0023635');
     expect(row['MSME Activity Type']).toBe('Manufacturing');
-    expect(row['Additional Addresses']).toBe(
-      'BRANCH OFFICE:-: Garhi Road, Village Basai, Gurgaon; U.P Bo: Vijay Roadways Compound',
-    );
+    expect(row['Additional Address']).toBe('Garhi Road, Village Basai, Gurgaon; Vijay Roadways Compound');
+    expect(row['Additional City']).toBe('');
+    expect(row['Additional Address Contact Details']).toBe('BRANCH OFFICE:-; U.P Bo');
   });
 
-  it('leaves Additional Addresses blank (not a stray "; ") when the ledger has none', () => {
+  it('leaves every Additional * column blank (not a stray "; ") when the ledger has none', () => {
     const [row] = mapper.toVendorRows([baseLedger]);
-    expect(row['Additional Addresses']).toBe('');
+    expect(row['Additional Address']).toBe('');
+    expect(row['Additional City']).toBe('');
+    expect(row['Additional Address Contact Details']).toBe('');
   });
 
   it('maps Fax/CC Email/Default WhatsApp No/Tally Notes, distinct from the existing Notes column (ledger.description)', () => {
@@ -215,15 +217,29 @@ describe('VendorMapper', () => {
         description: 'Preferred hardware supplier',
         fax: '91-413-2279403',
         emailCc: 'ashutosh.Sharma@awfis.com',
-        defaultWhatsAppContactLabel: 'Primary Mobile No.',
+        defaultWhatsAppNumber: '+91-9811983459',
         notes: 'New Property-Plot CP-3',
       },
     ]);
     expect(row.Fax).toBe('91-413-2279403');
     expect(row['CC Email']).toBe('ashutosh.Sharma@awfis.com');
-    expect(row['Default WhatsApp No']).toBe('Primary Mobile No.');
+    expect(row['Default WhatsApp No']).toBe('+91-9811983459');
     expect(row['Tally Notes']).toBe('New Property-Plot CP-3');
     // The pre-existing Notes column (ledger.description) is untouched.
     expect(row.Notes).toBe('Preferred hardware supplier');
+  });
+
+  // Added 2026-11-18 — corrects an earlier bug: this column used to show the
+  // literal label text ("Primary Mobile No.") with no real number. The
+  // actual mobile/empty-CONTACTDETAILS fallback resolution now happens in
+  // the PARSER (see TallyResponseParser.readDefaultWhatsAppNumber's doc
+  // comment and its own dedicated tests in response.parser.spec.ts) — this
+  // mapper is just a thin `?? ''` pass-through of whatever
+  // defaultWhatsAppNumber the parser already resolved.
+  it('passes the parser\'s already-resolved defaultWhatsAppNumber straight through', () => {
+    const [row] = mapper.toVendorRows([
+      { ...baseLedger, defaultWhatsAppNumber: '+91-9811983459' },
+    ]);
+    expect(row['Default WhatsApp No']).toBe('+91-9811983459');
   });
 });

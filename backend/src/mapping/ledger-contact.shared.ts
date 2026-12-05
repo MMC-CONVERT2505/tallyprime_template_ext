@@ -116,25 +116,137 @@ export function formatYesNo(value: boolean | null | undefined): string {
   return value ? 'Yes' : 'No';
 }
 
+/** One entry of TallyLedger.additionalAddresses — see that field's own doc
+ *  comment for the full live-verification evidence behind each sub-field. */
+type AdditionalAddressEntry = {
+  addressName: string | null;
+  address: string | null;
+  state?: string | null;
+  country?: string | null;
+  pincode?: string | null;
+  city?: string | null;
+  contactPerson?: string | null;
+  phone?: string | null;
+  mobile?: string | null;
+  fax?: string | null;
+  email?: string | null;
+  panNumber?: string | null;
+  tinNumber?: string | null;
+  cstNumber?: string | null;
+  gstin?: string | null;
+};
+
+export interface SplitAdditionalAddresses {
+  address: string;
+  city: string;
+  state: string;
+  country: string;
+  pincode: string;
+  /** Everything Tally's "Mailing Details for: <name>" screen shows beyond
+   *  the 5 location columns (addressName label, contact person/phone/
+   *  mobile/fax/email/GSTIN/PAN/TIN/CST) — kept in one column rather than
+   *  dropped, same "don't fabricate, don't discard real data" standard as
+   *  every other mapper in this project. */
+  contactDetails: string;
+}
+
+const EMPTY_SPLIT_ADDITIONAL_ADDRESSES: SplitAdditionalAddresses = {
+  address: '',
+  city: '',
+  state: '',
+  country: '',
+  pincode: '',
+  contactDetails: '',
+};
+
+/** Joins one sub-field across every address entry — multiple entries
+ *  (e.g. two branch offices) join with "; ", same separator already used
+ *  for the combined Additional Address Contact Details column below;
+ *  entries where this specific sub-field is blank are skipped, not written
+ *  as an empty placeholder. */
+function joinAcrossEntries(
+  entries: AdditionalAddressEntry[],
+  pick: (entry: AdditionalAddressEntry) => string | null | undefined,
+): string {
+  return entries
+    .map((e) => pick(e)?.trim())
+    .filter((s): s is string => Boolean(s))
+    .join('; ');
+}
+
 /**
  * TallyLedger.additionalAddresses (LEDMULTIADDRESSLIST.LIST — Tally's "Set/
- * alter multiple mailing details" feature) flattened into one Zoho cell —
- * added 2026-11-11. Each entry's own addressName (e.g. "BRANCH OFFICE:-")
- * prefixes its address, multiple entries joined with "; " — the same
- * "flatten a Tally list into one readable cell" convention already used for
- * splitBillingAddress's Street2 (", "-joined) and ledger.mapper.ts's GST
- * Rate Breakdown.
+ * alter multiple mailing details" feature) split into separate Address/
+ * City/State/Country/Pincode columns — added 2026-11-21, replacing the
+ * single combined "Additional Addresses" cell (formatAdditionalAddresses)
+ * at explicit request: each location field needs its own Customer.xlsx/
+ * Vendor.xlsx column rather than being crammed into one cell. A ledger
+ * with MULTIPLE additional addresses (e.g. two branch offices) joins each
+ * field across entries with "; ", in the same entry order, so "Additional
+ * City" entry N corresponds to "Additional Address" entry N — the same
+ * "flatten a Tally list, don't fabricate a single-entry assumption"
+ * convention this project already used for the combined cell. The
+ * address's own multi-line text is flattened with ", " first (Zoho's
+ * columns are single-line, matching splitBillingAddress's own Street2
+ * convention), then joined across entries with "; ".
+ *
+ * Contact-ish fields (addressName label, contact person/phone/mobile/fax/
+ * email/GSTIN/PAN/TIN/CST) — real data this project's earlier combined
+ * column captured and that would otherwise be silently dropped by this
+ * split — are kept in a 6th `contactDetails` column rather than discarded.
  */
-export function formatAdditionalAddresses(
-  addresses: { addressName: string | null; address: string | null }[] | undefined,
-): string {
-  if (!addresses || addresses.length === 0) return '';
-  return addresses
+export function splitAdditionalAddresses(
+  addresses: AdditionalAddressEntry[] | undefined,
+): SplitAdditionalAddresses {
+  if (!addresses || addresses.length === 0) return EMPTY_SPLIT_ADDITIONAL_ADDRESSES;
+
+  const contactDetails = addresses
     .map((a) => {
       const name = a.addressName?.trim();
-      const text = a.address?.replace(/\n/g, ', ') ?? '';
-      return name ? `${name}: ${text}` : text;
+      const bits = [
+        a.contactPerson && `Contact: ${a.contactPerson}`,
+        a.phone && `Phone: ${a.phone}`,
+        a.mobile && `Mobile: ${a.mobile}`,
+        a.fax && `Fax: ${a.fax}`,
+        a.email && `Email: ${a.email}`,
+        a.gstin && `GSTIN: ${a.gstin}`,
+        a.panNumber && `PAN: ${a.panNumber}`,
+        a.tinNumber && `TIN: ${a.tinNumber}`,
+        a.cstNumber && `CST: ${a.cstNumber}`,
+      ].filter((s): s is string => Boolean(s));
+      return [name, ...bits].filter((s): s is string => Boolean(s)).join(', ');
     })
     .filter((s) => s !== '')
     .join('; ');
+
+  return {
+    address: joinAcrossEntries(addresses, (a) => a.address?.replace(/\n/g, ', ')),
+    city: joinAcrossEntries(addresses, (a) => a.city),
+    state: joinAcrossEntries(addresses, (a) => a.state),
+    country: joinAcrossEntries(addresses, (a) => a.country),
+    pincode: joinAcrossEntries(addresses, (a) => a.pincode),
+    contactDetails,
+  };
+}
+
+/**
+ * Resolves the ACTUAL "Default WhatsApp No" value for Customer.xlsx/
+ * Vendor.xlsx — see TallyLedger.defaultWhatsAppNumber's doc comment for the
+ * live correction this fixes (the column previously showed the literal
+ * label text, e.g. "Primary Mobile No.", with no number).
+ *
+ * The resolution itself (own PHONENUMBER, a bare-digit label, or falling
+ * back to the ledger's own `mobile` for the "Primary Mobile No." label/
+ * empty-CONTACTDETAILS cases) moved INTO the parser as of 2026-11-18 (see
+ * TallyResponseParser.readDefaultWhatsAppNumber's doc comment) specifically
+ * so Tally Direct's own raw Customer/Vendor export shows the resolved
+ * number too, not just this Zoho-mapped one — this is now a thin
+ * `?? ''` accessor, kept as its own function only so both call sites
+ * (customer.mapper.ts/vendor.mapper.ts) share one place to update if that
+ * ever changes again.
+ */
+export function resolveDefaultWhatsAppNumber(
+  ledger: Pick<TallyLedger, 'defaultWhatsAppNumber'>,
+): string {
+  return ledger.defaultWhatsAppNumber ?? '';
 }

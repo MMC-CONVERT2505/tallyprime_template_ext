@@ -12,6 +12,7 @@ import { StockItemMapper } from '../../mapping/stock-item.mapper';
 import { StockJournalMapper } from '../../mapping/stock-journal.mapper';
 import { VendorMapper } from '../../mapping/vendor.mapper';
 import { buildStockItemIndex, tallyDateToJsDate } from '../../mapping/voucher-line.shared';
+import { VoucherTypeHierarchyResolver } from '../../mapping/voucher-type-hierarchy.resolver';
 import {
   ZOHO_ENTITIES,
   ZohoEntityKey,
@@ -25,6 +26,7 @@ import {
   TallyLedger,
   TallyStockItem,
   TallyVoucher,
+  TallyVoucherType,
 } from '../interfaces/tally.interfaces';
 import { FULL_SYNC_QUICK_LOCK_TTL_MS } from './full-sync.constants';
 import { TallyFullSyncService } from './full-sync.service';
@@ -34,6 +36,18 @@ export interface MappedZohoEntity {
   rows: Array<Record<string, unknown>>;
 }
 
+/**
+ * Tally's own RESERVEDNAME for each Zoho voucher-derived entity — see
+ * TallyVoucherType.reservedName's doc comment. NOT the literal voucher type
+ * name a real company uses (that's whatever they renamed it to, or any
+ * number of custom variants built on top of it) — `doMapAll` resolves every
+ * real voucher type actually present in this company's data against this
+ * value via VoucherTypeHierarchyResolver, then merges ALL of them, instead
+ * of looking up one hardcoded literal name that may match zero real
+ * vouchers (confirmed live: AJP IMPEX PRIVATE LIMITED (From 25 ) has none
+ * literally typed "Sales" — its real Sales-behavior type is named
+ * "Invoice", with half a dozen further custom variants based on it).
+ */
 const VOUCHER_TYPE_BY_ENTITY: Partial<Record<ZohoEntityKey, string>> = {
   INVOICE: 'Sales',
   BILL: 'Purchase',
@@ -139,18 +153,37 @@ export class TallyFullSyncMappingService {
     const ledgers = await this.requireMaster<TallyLedger>(company, 'LEDGERS');
     const stockItems = await this.requireMaster<TallyStockItem>(company, 'STOCK_ITEMS');
     const costCentres = await this.requireMaster<TallyCostCentre>(company, 'COST_CENTRES');
+    const voucherTypes = await this.requireMaster<TallyVoucherType>(company, 'VOUCHER_TYPES');
 
     const resolver = new GroupHierarchyResolver(groups);
     const itemIndex = buildStockItemIndex(stockItems);
+    const voucherTypeResolver = new VoucherTypeHierarchyResolver(voucherTypes);
+    const realVoucherTypeNames = Object.keys(
+      (await this.fullSync.getManifest(company))?.voucherTypeBreakdown ?? {},
+    );
 
-    const salesVouchers = await this.optionalVoucherType(company, VOUCHER_TYPE_BY_ENTITY.INVOICE!);
-    const purchaseVouchers = await this.optionalVoucherType(company, VOUCHER_TYPE_BY_ENTITY.BILL!);
-    const creditNoteVouchers = await this.optionalVoucherType(
+    const salesVouchers = await this.vouchersByReservedBehavior(
       company,
+      voucherTypeResolver,
+      realVoucherTypeNames,
+      VOUCHER_TYPE_BY_ENTITY.INVOICE!,
+    );
+    const purchaseVouchers = await this.vouchersByReservedBehavior(
+      company,
+      voucherTypeResolver,
+      realVoucherTypeNames,
+      VOUCHER_TYPE_BY_ENTITY.BILL!,
+    );
+    const creditNoteVouchers = await this.vouchersByReservedBehavior(
+      company,
+      voucherTypeResolver,
+      realVoucherTypeNames,
       VOUCHER_TYPE_BY_ENTITY.CREDIT_NOTE!,
     );
-    const stockJournalVouchers = await this.optionalVoucherType(
+    const stockJournalVouchers = await this.vouchersByReservedBehavior(
       company,
+      voucherTypeResolver,
+      realVoucherTypeNames,
       VOUCHER_TYPE_BY_ENTITY.STOCK_JOURNAL!,
     );
 
@@ -211,5 +244,32 @@ export class TallyFullSyncMappingService {
       `VOUCHERS:${voucherType}`,
     );
     return data ?? [];
+  }
+
+  /**
+   * Merges EVERY real voucher-type bucket actually present in this
+   * company's data (`realVoucherTypeNames`, from the full sync's own
+   * voucherTypeBreakdown) whose RESERVEDNAME resolves to `reservedBehavior`
+   * — see VOUCHER_TYPE_BY_ENTITY's doc comment for why a single literal
+   * name lookup (the old `optionalVoucherType` behavior) silently drops
+   * real vouchers for any company that renamed a standard type or created
+   * custom variants based on it. Order is the breakdown's own key order
+   * (insertion order from groupAndStoreByVoucherType, itself the order
+   * voucher types were first encountered in the full fetch) — not
+   * meaningful, just deterministic.
+   */
+  private async vouchersByReservedBehavior(
+    company: string,
+    resolver: VoucherTypeHierarchyResolver,
+    realVoucherTypeNames: string[],
+    reservedBehavior: string,
+  ): Promise<TallyVoucher[]> {
+    const matchingTypeNames = realVoucherTypeNames.filter(
+      (name) => resolver.resolveReservedBehavior(name) === reservedBehavior,
+    );
+    const buckets = await Promise.all(
+      matchingTypeNames.map((name) => this.optionalVoucherType(company, name)),
+    );
+    return buckets.flat();
   }
 }

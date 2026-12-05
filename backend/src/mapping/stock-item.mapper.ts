@@ -39,6 +39,16 @@ export interface ZohoItemRow {
   'Alias Name': string;
   Description: string;
   'HSN/SAC': string;
+  /**
+   * Added 2026-11-21 — Tally's own "Source of details" row (shown under
+   * "HSN/SAC & Related Details" once the top-level selector reads "As per
+   * Company/Stock Group"), from TallyStockItem.effectiveHsnSourceName. New
+   * columns, appended past the real template's own 67 — same "review-only
+   * columns past the real Zoho header row" precedent this project already
+   * uses elsewhere (e.g. ledger.mapper.ts's COA additions).
+   */
+  'HSN/SAC Source': string;
+  'GST Rate Source': string;
   Account: string;
   'Purchase Account': string;
   'Inventory Valuation Method': string;
@@ -113,15 +123,35 @@ export class StockItemMapper {
   }
 
   private toItemRow(item: TallyStockItem): ZohoItemRow {
-    const intra = deriveIntraStateTax(item.gstRate);
-    const inter = deriveInterStateTax(item.gstRate);
+    // Prefer the resolved/cascaded value (effectiveHsnCode/effectiveGstRate/
+    // effectiveGstTaxability — set by MasterExtractionService.getStockItems'
+    // Stock-Group-parent-chain walk) over the item's own, possibly-null raw
+    // field. Fixed 2026-11-21: this mapper previously read the RAW fields
+    // directly, so any item that inherits its classification from its Stock
+    // Group (Tally's own "As per Company/Stock Group" selector — the common
+    // case, not an edge case) wrote blank HSN/SAC and Tax columns even
+    // though the backend had already resolved the real value. VERIFIED live
+    // on Stock Item "Steel Dustbin" (MasterID 6413): own hsnCode/gstRate
+    // both null, but its parent Stock Group "Plastic" resolves HSN "3923",
+    // Taxable, 18% — exactly what Tally's own UI shows under "Source of
+    // details: Plastic". `?? item.x` kept as a fallback for any caller that
+    // bypasses getStockItems' enrichment (e.g. calling mapStockItems/this
+    // mapper directly in a test) and so never gets the effective* fields at
+    // all — same optional-field convention as every other effective* field.
+    const effectiveHsnCode = item.effectiveHsnCode ?? item.hsnCode ?? null;
+    const effectiveGstRate = item.effectiveGstRate ?? item.gstRate ?? null;
+    const effectiveGstTaxability = item.effectiveGstTaxability ?? item.gstTaxability ?? null;
+    const intra = deriveIntraStateTax(effectiveGstRate);
+    const inter = deriveInterStateTax(effectiveGstRate);
 
     return {
       'Item Name': item.name,
       SKU: item.alias ?? '',
       'Alias Name': item.alias ?? '',
       Description: item.description ?? '',
-      'HSN/SAC': item.hsnCode ?? '',
+      'HSN/SAC': effectiveHsnCode ?? '',
+      'HSN/SAC Source': item.effectiveHsnSourceName ?? '',
+      'GST Rate Source': item.effectiveGstSourceName ?? '',
       Account: item.salesAccount ?? '',
       'Purchase Account': item.purchaseAccount ?? '',
       'Inventory Valuation Method': item.inventoryValuationMethod ?? '',
@@ -136,8 +166,8 @@ export class StockItemMapper {
       'Item Type': 'Sales and Purchases',
       'Product Type': item.itemType ?? 'goods',
       Status: 'Active',
-      Taxable: item.gstTaxability ? item.gstTaxability.toLowerCase() === 'taxable' : '',
-      'Taxability Type': item.gstTaxability ?? '',
+      Taxable: effectiveGstTaxability ? effectiveGstTaxability.toLowerCase() === 'taxable' : '',
+      'Taxability Type': effectiveGstTaxability ?? '',
       'Intra State Tax Name': intra.name,
       'Intra State Tax Rate': intra.rate,
       'Intra State Tax Type': intra.type,
